@@ -71,7 +71,10 @@ html, body {
   top: 0;
   right: 0;
   bottom: 0;
-  width: min(var(--term-drawer-open-width), calc(100% - var(--term-handle-width)));
+  /* 0.4.0：右缘不再有 24px 竖条把手与让位带，所以只给 44px ——
+     足够让右上角那个 28px 浮动图标永远能从抽屉左边缘外够到，
+     不用再跟着把手宽度走。 */
+  width: min(var(--term-drawer-open-width), calc(100% - 44px));
   z-index: 30;
   display: flex;
   flex-direction: column;
@@ -110,6 +113,12 @@ html, body {
   align-items: stretch;
   gap: var(--space-1);
   padding: 0 var(--space-3);
+  /* 0.4.0：AI 图标浮在 .main 的右上角，纵向正好占住这一条 40px 的标签条。
+     右边留出它的宽度 + 间距，标签条滚到最右一屏时「+」不会落在图标底下
+     （否则点「+」会开 AI 抽屉）。这只是「滚到尽头」这一档的保护：
+     中途滚动时标签仍会从它下面经过 —— 图标浮在标签条上本来就是有取舍的，
+     下一次做「标签条是否该让位」时再统一处理。 */
+  padding-right: calc(var(--space-3) + 34px);
   border-bottom: 1px solid var(--term-line);
   background: var(--term-bg);
   position: relative;
@@ -143,16 +152,15 @@ html, body {
   background: var(--term-bg);
 }
 
-/* TASK-FIX17-F2（F-12）：右侧常驻让出 --term-handle-width（24px）。
-   收起态把手正好铺在这条空带里，不再压住终端最右一列；
-   展开态抽屉覆盖终端右侧，这条空带被盖住，无副作用。
-   注意不能改成给 `[data-role="terminal-host"]` 加 padding：pane 是 inset:0
-   绝对定位，父级 padding 对它无效，只有改这里的 inset 才真正缩窄终端。
-   空带里露出的底色就是 host 的 --term-bg（terminal-surface.css 里 xterm 的
-   .xterm / .xterm-screen / .xterm-viewport 也取同一个变量），不会出现异色边。 */
+/* 0.4.0：把手改成右上角浮动图标，不再让位（inset 回到 0）。
+   以前这里是「右侧让出 24px 竖条把手的宽度」（F-12），代价是终端永远少一列宽、
+   还会在空带里露出一条不同色的边。把手变成终端右上角的小图标后，这个代价
+   就不需要了，终端重新铺满整个 terminal-host。
+   注意不能改成给 `[data-role="terminal-host"]` 加 padding：pane 是绝对定位，
+   父级 padding 对它无效，只有改这里的 inset 才真正改变终端尺寸。 */
 [data-role="terminal-host"] .terminal-pane {
   position: absolute;
-  inset: 0 var(--term-handle-width) 0 0;
+  inset: 0;
   min-width: 0;
   min-height: 0;
 }
@@ -162,78 +170,93 @@ html, body {
 }
 
 /* ------------------------------------------------------------------ *
- * 把手：收起 / 展开都在，贴 main 右缘垂直居中；抽屉展开时跟到抽屉左缘。
- * 尺寸 24×78（含 1px 边框），圆角只在左侧。
+ * 把手（0.4.0）：右上角一个 28×28 的浮动图标按钮。
+ *
+ * 为什么不再用右缘竖条：24px 的常驻让位带让终端永远少一列宽，还多一条
+ * 不同色的竖边，换来的却只是把「AI」两个字竖排。图标浮在终端角逐上就够，
+ * 不需要任何让位。
+ *
+ * 坐标基准是 .main（position: relative），所以 top/right 各 6px 落在
+ * **标签条那条带的右端** —— 不是 terminal-host 内部。这是刻意的：
+ *   * 抽屉自己也是从 .main 的 top:0 盖下来的，已经覆盖了这条带；收起态的
+ *     图标与展开态的抽屉头共用同一条顶边，展开时只是沿顶边平移到抽屉左缘，
+ *     不需要第二套纵向规则（旧版那套「垂直居中 + 文件面板高度补偿」由此全部作废）；
+ *   * 反过来把节点挪进 [data-role="terminal-host"] 会坏两件事：它 overflow:hidden，
+ *     且空态可见时那条 flex 被收成 0 高（components.css 的 :has 规则），
+ *     图标会被裁掉 —— 空态下反而失去唯一入口。
+ * 角标挂在按钮外沿（top/right 取负值），所以父级不能开 overflow:hidden。
  * ------------------------------------------------------------------ */
 
 [data-role="ai-handle"] {
   position: absolute;
-  right: 0;
-  /* TASK-FIX-UI-REST §6.1：把手挂在 .main 里，而 .main 高度 = 视口 - 状态栏。
-     要让把手落在「视口」中心，需要补回状态栏高度的一半
-     （F09：1440×900 下 437 → 450）。 */
-  top: calc(50% + var(--term-statusbar-height) / 2);
-  transform: translateY(-50%);
-  z-index: 32;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  width: var(--term-handle-width);
-  height: var(--term-handle-height);
+  top: 6px;
+  right: 6px;
+  width: 28px;
+  height: 28px;
   box-sizing: border-box;
   padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 32;
   color: var(--term-dim);
   background: var(--term-panel-2);
   border: 1px solid var(--term-line-2);
-  border-right: none;
-  border-radius: var(--term-radius-lg) 0 0 var(--term-radius-lg);
+  border-radius: var(--term-radius-md);
   box-shadow: -3px 0 12px var(--term-shadow);
   cursor: pointer;
-  font-size: 12px;
-  line-height: 1;
+  /* right 也要过渡：开合抽屉时图标是跟着滑过去的，不是瞬移。 */
   transition:
     right 0.18s cubic-bezier(0.4, 0, 0.2, 1),
-    background 0.12s ease,
-    color 0.12s ease;
+    background 0.12s,
+    color 0.12s,
+    opacity 0.12s;
+  /* 它压在终端字上：默认略透，hover / 聚焦时变实。 */
+  opacity: 0.92;
 }
 
-/* TASK-FIX-ACCEPT3：把手命中区 = 元素本体（24px，含 1px 边框）。
-   以前用透明 ::before 把热区扩到 48px，收起态向左多占 26px，盖住终端
-   最右侧一列文字、从该带起拖选不中字（VERIFY-ACCEPT V04 FAIL）。现在
-   不再有超出元素本体的热区，elementFromPoint 在左边缘外 2px 命中终端。 */
+/* 焦点环与页面其它 CTA 同一条写法（全局 :focus-visible 已给，图标按钮
+   背景透明时那圈 outline 仍然可见，这里只把 hover 的实心态一并给上，
+   免得键盘用户看不到「我现在在这个按钮上」）。 */
+[data-role="ai-handle"]:focus-visible {
+  background: var(--term-raise);
+  color: var(--term-fg-2);
+  opacity: 1;
+}
 
+/* 展开态：右缘退到抽屉左边缘之外 8px。
+   两项同源：抽屉宽 = min(--term-drawer-open-width, 100% - 44px)，
+   所以把这里的 44px 与 layout 里抽屉那条对齐，图标就永远落在抽屉外面、
+   不会被抽屉盖住，也不会滑出 .main 左边缘（窄窗时它固定在 x≈8…36）。 */
 [data-role="app"][data-ai-open="true"] [data-role="ai-handle"] {
-  right: min(var(--term-drawer-open-width), calc(100% - var(--term-handle-width)));
+  right: calc(min(var(--term-drawer-open-width), calc(100% - var(--term-handle-width))) + 8px);
+}
+
+/* 同一个按钮两个方向：收起态朝左（开），展开态掉头朝右（收）。 */
+[data-role="app"][data-ai-open="true"] [data-role="ai-handle"] .handle-ico {
+  transform: rotate(180deg);
 }
 
 [data-role="ai-handle"]:hover {
   background: var(--term-raise);
   color: var(--term-fg-2);
+  opacity: 1;
 }
 
-[data-role="ai-handle"] .handle-icon {
+/* 图标不吃鼠标：命中区永远是按钮本体（28×28），不做隐形外扩。 */
+[data-role="ai-handle"] .handle-ico {
   pointer-events: none;
-  font-size: 12px;
-}
-
-[data-role="ai-handle"] .handle-text {
-  pointer-events: none;
-  font: 600 9px / 1 var(--magpie-font);
-  letter-spacing: 0.14em;
-  writing-mode: vertical-rl;
-  text-orientation: mixed;
-  color: inherit;
-  opacity: 0.9;
+  display: block;
+  transition: transform 0.18s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 [data-role="ai-handle"] .handle-badge {
   pointer-events: none;
-  /* 角标完全落在把手内部，与把手同一条轴线（D1）。 */
+  /* 角标挂在按钮外沿：28px 的图标里塞不下 16px 高的圆角标，
+     硬塞会盖住图形本身，所以让它骑在右上角外面。 */
   position: absolute;
-  top: 4px;
-  right: 3px;
+  top: -5px;
+  right: -5px;
   left: auto;
   display: inline-flex;
   align-items: center;

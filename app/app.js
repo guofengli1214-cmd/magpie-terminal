@@ -1154,19 +1154,162 @@ function startThemeSync() {
   return themeSync;
 }
 
-/**
- * 终端区空态（0.3.0）：没有会话时显示「还没有连接任何主机」。
+/* ------------------------------------------------------------------ *
+ * 终端区空态（0.3.0 起；0.4.0 加了「空态主机列表」）
  *
  * 节点写在 app/index.html 里（`data-role="terminal-empty"`，位于 terminal-host 之后、
- * file-panel-host 之前），这里只负责按「会话数是否为 0」切 hidden 并绑「添加主机」。
+ * file-panel-host 之前）。这里负责两件事：
+ *   1. 按「会话数是否为 0」切 hidden；
+ *   2. 空态可见时列出已配置主机，点一台直接连（0.4.0，A 卡）。
  * 订阅 store：会话连上 / 关掉都自动跟着变，不需要各处手动调。
+ * ------------------------------------------------------------------ */
+
+/** 空态主机列表的防竞态 token：回来时不是最新一发就丢弃（与 refreshAiSessions 同款）。 */
+let emptyHostsToken = 0;
+/** 「读不到主机清单」的状态栏提示只发一次；下一次读取成功后再允许发。 */
+let emptyHostsNoticeShown = false;
+
+/** 这台主机是不是已经有跑着的会话（决定空态里那行是「连接」还是「已连接」）。 */
+function runningSessionOfHost(snapshot, hostId) {
+  if (!snapshot || !Array.isArray(snapshot.sessions)) return null;
+  return (
+    snapshot.sessions.find(
+      (session) =>
+        session.kind === "remote" && session.hostId === hostId && session.status === "running",
+    ) || null
+  );
+}
+
+/** 主机有没有可用凭据（与 hosts-panel 的 connectHost 同口径，只用于加提示，不做决策）。 */
+function hostHasCredentials(host) {
+  if (host.hasSecret) return true;
+  return host.authType === "privateKey" && Boolean(host.privateKeyPath);
+}
+
+/** 空态里的主机清单容器（不存在就说明 index.html 结构变了，直接放弃）。 */
+function emptyHostsMount() {
+  return terminalEmptyHost ? terminalEmptyHost.querySelector('[data-role="terminal-empty-hosts"]') : null;
+}
+
+/**
+ * 把主机清单画进空态。
+ *
+ * 为什么每台给一整条按钮：空态的用途就是「点一下就连」，一行一台是最短路径；
+ * 已连接的那台不重复建会话，而是切到既有标签（再建一个就是两条一模一样的 ssh）。
+ *
+ * @param {object} snapshot 会话 store 快照（判「已连接」用）
  */
+async function renderEmptyHosts(snapshot) {
+  const mount = emptyHostsMount();
+  if (!mount) return;
+  const token = ++emptyHostsToken;
+  const snap = snapshot || store.getSnapshot();
+  const result = await api.hosts();
+  // 竞态：另一发请求已经先回来了（或空态已消失），这一发的结果就地作废。
+  if (token !== emptyHostsToken) return;
+  mount.textContent = "";
+  // role 跟着内容走：只有「真的是一列条目」时才是 list，
+  // 占位那两行是一句说明（挂在 list 里对读屏是无效结构）。
+  mount.removeAttribute("role");
+
+  if (!result.ok) {
+    const line = document.createElement("p");
+    line.className = "terminal-empty-hosts-empty";
+    line.textContent = `读不到主机清单（${result.code}）。`;
+    mount.appendChild(line);
+    // 一次失败只提示一次：空态会跟着主机面板的增删重画，同样的失败重复弹
+    // 只会把状态栏刷成噪音。下一次读取成功就重置，保证「新的一次故障」还能说。
+    if (statusBar && !emptyHostsNoticeShown) {
+      emptyHostsNoticeShown = true;
+      statusBar.setNotice(result.userText || `读不到主机清单（${result.code}）`, "warn");
+    }
+    return;
+  }
+  emptyHostsNoticeShown = false;
+
+  const hosts = Array.isArray(result.data && result.data.hosts) ? result.data.hosts : [];
+  if (hosts.length === 0) {
+    const line = document.createElement("p");
+    line.className = "terminal-empty-hosts-empty";
+    line.textContent = "还没有配置主机。";
+    mount.appendChild(line);
+    return;
+  }
+
+  for (const host of hosts) {
+    const running = runningSessionOfHost(snap, host.id);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "terminal-empty-host";
+    button.setAttribute("data-role", "terminal-empty-host");
+    button.setAttribute("data-host-id", host.id);
+    button.setAttribute("data-connected", running ? "true" : "false");
+    // 读屏只念这一句：主机名 + 动作，不念地址那行的拼接（user@host:port 对读屏
+    // 是一串噪音）。已连接的那台仍念「连接」——它点下去的效果就是回到那个标签。
+    button.setAttribute("aria-label", `连接 ${host.name}`);
+
+    const dot = document.createElement("span");
+    dot.className = "terminal-empty-host-dot";
+    dot.setAttribute("aria-hidden", "true");
+    button.appendChild(dot);
+
+    const text = document.createElement("span");
+    text.className = "terminal-empty-host-text";
+    const name = document.createElement("span");
+    name.className = "terminal-empty-host-name";
+    name.textContent = host.name;
+    const address = `${host.username}@${host.host}:${host.port}`;
+    const addr = document.createElement("span");
+    addr.className = "terminal-empty-host-addr";
+    // 地址可能被 460px 的列宽截断：title 给全量，hover 能看到。
+    addr.setAttribute("title", address);
+    addr.textContent = address;
+    if (!hostHasCredentials(host)) {
+      // 缺凭据不是错误，只是「点下去会先弹表单」—— 提前说明，省一次意外。
+      addr.setAttribute("data-nocred", "true");
+      addr.textContent = `${address} · 未填凭据`;
+      addr.setAttribute("title", `${address} · 未填凭据`);
+    }
+    text.append(name, addr);
+    button.appendChild(text);
+
+    const go = document.createElement("span");
+    go.className = "terminal-empty-host-go";
+    go.setAttribute("aria-hidden", "true");
+    go.textContent = running ? "已连接" : "连接";
+    button.appendChild(go);
+    // 「已连接」用 aria-current 交给读屏（accessibility 语义就在这个词上），
+    // 视觉上那两个字只是给人看的重复。
+    if (running) button.setAttribute("aria-current", "true");
+
+    button.addEventListener("click", () => {
+      // 点击时重新判一次「已连接」：这份清单是拉数据那一刻画的，中间那台会话
+      // 可能刚断（切到一个已经没了的标签比多连一次更糟）。
+      const live = runningSessionOfHost(store.getSnapshot(), host.id);
+      if (live) {
+        // 已经有会话：切到那个标签就好，不要再连一次（否则是两条一模一样的 ssh）。
+        store.setActive(live.id);
+        return;
+      }
+      // 缺凭据 / 指纹未记录都由 connectHost 自己弹表单 / 核对卡，这里不复制逻辑。
+      if (hostsPanel) void hostsPanel.connect(host);
+    });
+    mount.appendChild(button);
+  }
+  // 每一台都画完之后再把 list 语义写上（中途失败不会留下半个 list）。
+  mount.setAttribute("role", "list");
+}
+
 function renderTerminalEmpty() {
   if (!terminalEmptyHost) return;
   const sync = (snapshot) => {
     const empty = !snapshot || !Array.isArray(snapshot.sessions) || snapshot.sessions.length === 0;
+    const wasEmpty = terminalEmptyHost.getAttribute("data-empty") === "true";
     terminalEmptyHost.hidden = !empty;
     terminalEmptyHost.setAttribute("data-empty", empty ? "true" : "false");
+    // 只在「非空 → 空」时拉一次：空态一直挂着时每次 store 变更都请求一遍
+    // /api/hosts 是白烧一发（终端每输出一帧都会走到这里）。
+    if (empty && !wasEmpty) void renderEmptyHosts(snapshot);
   };
   const cta = terminalEmptyHost.querySelector('[data-role="terminal-empty-add"]');
   if (cta) {
@@ -1249,6 +1392,13 @@ function init() {
     // 文件面板的唯一入口是左侧 rail 的 rail-files）。
   });
   hostsPanel.init();
+
+  // 用户在主机面板里增删主机后，空态那份清单必须跟着变（它是另一棵树）。
+  // 只在空态可见时才重画：不可见时拉数据没有意义，连上主机后回来也会重新拉。
+  hostsPanel.onHostsChanged(() => {
+    if (!terminalEmptyHost || terminalEmptyHost.hidden) return;
+    void renderEmptyHosts(store.getSnapshot());
+  });
 
   renderTerminalEmpty();
 

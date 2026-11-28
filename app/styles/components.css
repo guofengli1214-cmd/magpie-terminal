@@ -3220,12 +3220,10 @@ button[disabled] {
   gap: 4px;
 }
 
-/* 文件面板展开时：AI 把手只在上方终端区域居中，不能盖住文件面板工具条
-   （1440×900、面板 420px 时实测会压住「关闭」按钮，点了没反应）。
-   --file-panel-h 由 app/ui/file-panel.js 在高度变化时写到 :root。 */
-html[data-files-open="true"] [data-role="ai-handle"] {
-  top: calc((100% - var(--file-panel-h, 224px)) / 2);
-}
+/* 0.4.0：这里原本有一条 `html[data-files-open="true"] [data-role="ai-handle"]`
+   的位移规则 —— 旧的右缘竖条把手垂直居中，文件面板展开后会压住工具条的
+   「关闭」按钮。把手改成终端右上角的图标后，它离文件面板永远隔着整个终端区，
+   这条规则失去存在理由，删掉比留一条假的约束好。 */
 
 /* 文件面板内部：[hidden] 必须真的隐藏。
    （作者样式里的 display: inline-flex / flex 会盖掉 UA 的 [hidden] { display:none }，
@@ -4209,6 +4207,129 @@ html[data-files-open="true"] [data-role="ai-handle"] {
 
 .terminal-empty-cta:focus-visible {
   border-color: var(--term-fg);
+}
+
+/* ------------------------------------------------------------------ *
+ * 空态主机列表（0.4.0 A 卡）：空态中间直接列出已配置主机，点一台就连。
+ *
+ * 为什么在这里而不是只留「添加主机」按钮：用户打开插件的第一眼就该看到
+ * 「我能连什么」。让人先开主机面板再挑一台，是两次点击换一个确定的答案。
+ *
+ * 高度上限 46vh：主机多时列表自己滚，不把标题 / 说明 / 底部 CTA 顶出屏幕。
+ * 颜色一律走 var(--term-*)，宽度用 min(460px, 100%) —— 窄窗不与页面 CTA 打架。
+ * ------------------------------------------------------------------ */
+.terminal-empty-hosts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  /* 父级是居中的 flex 列：不加这个，主机多时列表会被压扁（而不是自己滚），
+     标题与「添加主机」反而纹丝不动 —— 用户看到的是半个条目。 */
+  flex: 0 0 auto;
+  width: min(460px, 100%);
+  max-height: min(46vh, 420px);
+  overflow-y: auto;
+  /* 上下留一点，避免第一行贴住 hint、最后一行贴住「添加主机」；
+     左右为 0：条目自己整宽，与下方 CTA 同一条视觉中线。 */
+  margin: 10px 0 4px;
+  /* 列表本身不吞滚轮：滚动条只在这个盒子里出现。 */
+  overscroll-behavior: contain;
+  text-align: left;
+}
+
+.terminal-empty-host {
+  appearance: none;
+  /* 整宽、左对齐：每台主机是一条可点的横条，不是一个居中的胶囊。 */
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--term-line-2);
+  border-radius: var(--term-radius-md);
+  background: var(--term-panel-2);
+  color: var(--term-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  /* flex-shrink:0：条目在可滚的列里会被压扁，10px 内边距会被吃掉。 */
+  flex: 0 0 auto;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.terminal-empty-host:hover {
+  background: var(--term-raise);
+  border-color: var(--term-line);
+}
+
+/* 焦点环复用全局 :focus-visible（2px --term-focus + --term-selection 光晕），
+   这里只补一条边色 —— 与下方 .terminal-empty-cta:focus-visible 同一个写法，
+   键盘用户在两个控件之间移动时看到的是同一圈，不用重新找。 */
+.terminal-empty-host:focus-visible {
+  border-color: var(--term-fg);
+}
+
+/* 已连接的那台：绿点 + 右侧「已连接」。用 data-connected 而不是 :has()，
+   旧 WebView2 没有 :has。 */
+.terminal-empty-host-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--term-dim);
+}
+
+.terminal-empty-host[data-connected="true"] .terminal-empty-host-dot {
+  background: var(--term-ok);
+}
+
+.terminal-empty-host-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.terminal-empty-host-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--term-fg);
+  /* 主机名可能是很长的 FQDN：单行省略，完整值在 addr 那行的 title 里。 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-empty-host-addr {
+  font-size: 11.5px;
+  color: var(--term-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 缺凭据：不是错误，但点下去会先弹表单 —— 用警示色提前说清楚。 */
+.terminal-empty-host-addr[data-nocred="true"] {
+  color: var(--term-danger);
+}
+
+.terminal-empty-host-go {
+  font-size: 11.5px;
+  color: var(--term-dim);
+  /* 被推到最右：一眼看出这一整条都是「连接」这一个动作。 */
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.terminal-empty-host[data-connected="true"] .terminal-empty-host-go {
+  color: var(--term-ok);
+}
+
+.terminal-empty-hosts-empty {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--term-dim);
+  text-align: center;
 }
 
 /* =====================================================================
