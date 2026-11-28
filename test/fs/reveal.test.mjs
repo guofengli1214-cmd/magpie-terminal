@@ -10,10 +10,35 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { isPathInside, revealArgv, revealPath } from "../../src/fs/reveal.mjs";
+import { REVEAL_WAIT_MS, isPathInside, revealArgv, revealPath } from "../../src/fs/reveal.mjs";
 
 const DL_WIN = "C:\\Users\\x\\Downloads\\magpie-terminal";
 const DL_POSIX = "/home/x/dl";
+
+/**
+ * 假 child（0.4.0 E2：revealPath 现在要等 `'error'` / `'exit'`）。
+ *
+ * 只实现 revealPath 用到的三个成员：`on` / `unref`。事件由测试自己
+ * `queueMicrotask(() => child.emit(...))` 触发 —— 不真开窗口、不真跑命令。
+ */
+function fakeChild() {
+  const listeners = new Map();
+  const child = {
+    unrefCalled: 0,
+    on(event, cb) {
+      if (!listeners.has(event)) listeners.set(event, []);
+      listeners.get(event).push(cb);
+      return child;
+    },
+    unref() {
+      child.unrefCalled += 1;
+    },
+    emit(event, ...args) {
+      for (const cb of listeners.get(event) || []) cb(...args);
+    },
+  };
+  return child;
+}
 
 test("AC8：isPathInside —— 目录内 / 目录本身算在内；外面 / 前缀相似不算", () => {
   const opts = { platform: "win32" };
@@ -81,19 +106,16 @@ test("R6：非 Windows 平台用 open / xdg-open 打开所在目录", () => {
   });
 });
 
-test("AC8：revealPath 把 argv 原样交给注入的 spawn，并 detached/unref 不拖住服务", () => {
+test("AC8：revealPath 把 argv 原样交给注入的 spawn，并 detached/unref 不拖住服务", async () => {
   const calls = [];
-  let unrefCalled = false;
+  const child = fakeChild();
   const fakeSpawn = (command, args, options) => {
     calls.push({ command, args, options });
-    return {
-      unref() {
-        unrefCalled = true;
-      },
-    };
+    queueMicrotask(() => child.emit("exit", 0));
+    return child;
   };
   const target = path.win32.join(DL_WIN, "a.txt");
-  const result = revealPath(target, { spawnImpl: fakeSpawn, platform: "win32", isDirectory: false });
+  const result = await revealPath(target, { spawnImpl: fakeSpawn, platform: "win32", isDirectory: false });
   assert.equal(result.ok, true);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].command, "explorer.exe");
@@ -101,5 +123,95 @@ test("AC8：revealPath 把 argv 原样交给注入的 spawn，并 detached/unref
   assert.equal(calls[0].options.detached, true);
   assert.equal(calls[0].options.stdio, "ignore");
   assert.equal(calls[0].options.windowsHide, true);
-  assert.equal(unrefCalled, true, "必须 unref：文件管理器窗口不能拦住进程退出");
+  assert.ok(child.unrefCalled > 0, "必须 unref：文件管理器窗口不能拦住进程退出");
+});
+
+/* ------------- 0.4.0 E2：reveal 必须回报真实成败（不再无条件 ok） ------------- */
+
+test("E2：win32 + explorer.exe 退出码 1 也算成功（Windows explorer 的启动语义）", async () => {
+  const child = fakeChild();
+  const fakeSpawn = () => {
+    queueMicrotask(() => child.emit("exit", 1));
+    return child;
+  };
+  const result = await revealPath(path.win32.join(DL_WIN, "a.txt"), {
+    spawnImpl: fakeSpawn,
+    platform: "win32",
+    isDirectory: false,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.exitCode, 1);
+});
+
+test("E2：linux exit 1 → ok:false / REVEAL_EXIT（提示里带退出码）", async () => {
+  const child = fakeChild();
+  const fakeSpawn = () => {
+    queueMicrotask(() => child.emit("exit", 1));
+    return child;
+  };
+  const result = await revealPath("/home/x/dl/a.txt", {
+    spawnImpl: fakeSpawn,
+    platform: "linux",
+    isDirectory: false,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "REVEAL_EXIT");
+  assert.match(result.userText, /1/);
+  // 失败也要 unref：不能因为报错就把句柄留在进程里。
+  assert.ok(child.unrefCalled > 0);
+});
+
+test("E2：ENOENT → ok:false / REVEAL_NO_COMMAND（不再把 error 抛到进程级）", async () => {
+  const child = fakeChild();
+  const fakeSpawn = () => {
+    queueMicrotask(() =>
+      child.emit("error", Object.assign(new Error("spawn explorer.exe ENOENT"), { code: "ENOENT" })),
+    );
+    return child;
+  };
+  const result = await revealPath(path.win32.join(DL_WIN, "a.txt"), {
+    spawnImpl: fakeSpawn,
+    platform: "win32",
+    isDirectory: false,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "REVEAL_NO_COMMAND");
+  assert.match(result.userText, /explorer\.exe/);
+  assert.ok(child.unrefCalled > 0);
+});
+
+test("E2：其它 spawn error → ok:false / REVEAL_FAILED（带上原因）", async () => {
+  const child = fakeChild();
+  const fakeSpawn = () => {
+    queueMicrotask(() => child.emit("error", Object.assign(new Error("EACCES 没权限"), { code: "EACCES" })));
+    return child;
+  };
+  const result = await revealPath("/home/x/dl/a.txt", {
+    spawnImpl: fakeSpawn,
+    platform: "linux",
+    isDirectory: false,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "REVEAL_FAILED");
+  assert.match(result.userText, /EACCES/);
+});
+
+test("E2：迟迟不 exit → 到 REVEAL_WAIT_MS 算成功并 unref（explorer 可能不退出）", async () => {
+  const child = fakeChild();
+  const fakeSpawn = () => {
+    // 故意不发任何事件：模拟 explorer.exe 把请求转交后自己挂着。
+    return child;
+  };
+  const started = Date.now();
+  const result = await revealPath(path.win32.join(DL_WIN, "a.txt"), {
+    spawnImpl: fakeSpawn,
+    platform: "win32",
+    isDirectory: false,
+    waitMs: 30,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.waited, true);
+  assert.ok(Date.now() - started >= 25, "必须真的等到超时而不是立刻返回");
+  assert.ok(child.unrefCalled > 0);
+  assert.ok(REVEAL_WAIT_MS > 0 && REVEAL_WAIT_MS <= 5000, "超时要有界（默认 1500ms）");
 });

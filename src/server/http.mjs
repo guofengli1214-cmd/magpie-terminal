@@ -299,6 +299,13 @@ function publicConfigPayload(view) {
     basePrompt: view.basePrompt,
     showApprovalEffect: view.showApprovalEffect === true,
     downloadDir: view.downloadDir,
+    // 0.4.0 E1：`downloadDir` 仍是配置原值（null = 未设，前端要能区分）；
+    // `downloadDirEffective` 才是「实际会落盘的目录」—— 未设时就是默认目录。
+    // 有了它，前端不必先去设置页点一遍默认目录才能下载。
+    downloadDirEffective:
+      typeof view.downloadDir === "string" && view.downloadDir.length > 0
+        ? view.downloadDir
+        : defaultDownloadDir(),
     // TASK-FIX17-L4 R1：推理强度（publicConfig() 已归一，这里只负责带出去）。
     conversationReasoning: view.conversationReasoning,
     reviewReasoning: view.reviewReasoning,
@@ -873,12 +880,20 @@ export async function startServer(options = {}) {
    * 不做进程内缓存：`PUT /api/config` 改完目录、下一次下载就得落在新目录；
    * 缓存反而会让「改了没生效」成为默认行为。读一份小 JSON 的开销可以忽略。
    *
-   * @returns {Promise<string|null>}
+   * 0.4.0 E1：配置里 `downloadDir === null` 的意思是「用默认目录」，不是
+   * 「拒绝落盘」—— 这里直接把它变成 `defaultDownloadDir()`。默认目录**不主动
+   * mkdir**（`src/fs/export.mjs` 写盘前会 mkdir recursive）：保持惰性才能不在
+   * 用户家目录里凭空造目录。用户显式设的目录不在这里兜底：不可写时由 export.mjs
+   * 回 `downloadDirUnwritableError`，不能静默回落默认（那是另一种错误）。
+   *
+   * @returns {Promise<string|null>} 只在读配置本身失败时返回 null。
    */
   const readDownloadDir = async () => {
     try {
       const { config } = await readConfig();
-      return publicConfig(config).downloadDir;
+      const value = publicConfig(config).downloadDir;
+      if (typeof value === "string" && value.length > 0) return value;
+      return defaultDownloadDir();
     } catch {
       return null;
     }
@@ -1788,7 +1803,9 @@ export async function startServer(options = {}) {
       /* TASK-FIX17-L1 R5：导出日志到 downloadDir。
        * 与上面的 `GET /api/logs/export` **同源**（同一个 writer.readAll() +
        * 同一次 redactText），区别只是「写到目录」而不是「作为附件回给浏览器」。
-       * 未设置目录 → 400（前端据此回落 blob 下载）；写失败 → 500，不带 stack。 */
+       * 0.4.0 E1：`readDownloadDir()` 已把「未设目录」解释成默认目录，
+       * 所以这里正常不再 400；保留判断作兜底（读配置本身失败才会是 null）。
+       * 写失败 → 500，不带 stack。 */
       if (pathname === "/api/logs/export-to-dir" && req.method === "POST") {
         await readBody(req, res);
         if (res.writableEnded) return;

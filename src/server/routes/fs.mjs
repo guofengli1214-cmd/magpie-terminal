@@ -183,20 +183,39 @@ async function handleReveal(req, res, cors, readBody, ctx) {
       return true;
     }
     const info = await statPath(target);
-    const revealed = revealPath(info.path, {
+    // 0.4.0 E2：revealPath 现在是 async，且返回的是**真实**结果 —— 不许再
+    // 无条件回 200（旧行为让用户看到「已打开」但窗口没出来）。
+    const revealed = await revealPath(info.path, {
       spawnImpl: ctx.revealSpawn,
       isDirectory: info.type === "dir",
     });
     logEvent(ctx, {
-      level: "info",
-      code: "REVEAL_OPENED",
-      msg: "download folder revealed",
+      level: revealed.ok ? "info" : "warn",
+      code: revealed.ok ? "REVEAL_OPENED" : "REVEAL_FAILED",
+      msg: revealed.ok ? "download folder revealed" : "reveal download folder failed",
       route: "POST /api/fs/reveal",
       // 只记 basename（完整路径不进日志）。
       name: baseName(info.path),
       isDirectory: info.type === "dir",
       command: revealed.command,
+      // 0.4.0 E2：这两项是「真的开出来了没有」的证据。
+      exitCode: Number.isFinite(Number(revealed.exitCode)) ? Number(revealed.exitCode) : null,
+      waited: revealed.waited === true,
+      reason: revealed.ok ? undefined : revealed.code,
     });
+    if (!revealed.ok) {
+      writeJson(
+        res,
+        500,
+        {
+          ok: false,
+          code: revealed.code || "REVEAL_FAILED",
+          userText: revealed.userText || "打开文件夹失败。",
+        },
+        cors,
+      );
+      return true;
+    }
     writeJson(res, 200, { ok: true, revealed: true }, cors);
   } catch (err) {
     sendError(res, cors, err);

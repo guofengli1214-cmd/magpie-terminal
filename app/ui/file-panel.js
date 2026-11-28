@@ -1727,7 +1727,12 @@ export default function createFilePanel(elements) {
   /** 调 `/api/fs/reveal`；失败只提示，不影响文件已经落盘这件事。 */
   async function revealSaved() {
     const targetPath = lastSavedPath;
-    if (!targetPath) return;
+    if (!targetPath) {
+      // 0.4.0 E3：刷新过页面 / 这次会话里没下载过 → lastSavedPath 是 null。
+      // 以前这里静默 return，用户点了完全没反应；现在说清楚为什么。
+      onNotice("这次会话里还没下载过文件，先把一个文件下载下来再点这里。", "warn");
+      return;
+    }
     if (!api || typeof api.revealPath !== "function") {
       onNotice("这个版本的本地服务不支持打开文件夹。", "warn");
       return;

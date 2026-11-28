@@ -768,11 +768,14 @@ export default function createSettingsPanel(elements) {
         ? payload.downloadDirDefault
         : null;
     downloadDirInput.value = typeof payload.downloadDir === "string" ? payload.downloadDir : "";
-    downloadDirInput.placeholder = downloadDirDefault || "留空则用浏览器默认下载目录";
+    // 0.4.0 E3：占位符与 hint 都说明「留空就用默认目录」（E1 后真的是这个行为）。
+    downloadDirInput.placeholder = downloadDirDefault
+      ? `留空则使用 ${downloadDirDefault}`
+      : "留空则用浏览器默认下载目录";
     if (downloadDirDefaultButton) downloadDirDefaultButton.disabled = !downloadDirDefault;
     if (downloadDirHint) {
       downloadDirHint.textContent = downloadDirDefault
-        ? `留空时不会自动建目录；点「用默认目录」会填入 ${downloadDirDefault}（保存后生效）。`
+        ? `留空就用这个目录：${downloadDirDefault}（下载和导出都会存到这里，第一次写盘时自动创建）。`
         : "留空则每次下载都交给浏览器。";
     }
   }
@@ -1199,7 +1202,8 @@ export default function createSettingsPanel(elements) {
 
     /* 5. 下载与导出目录（TASK-FIX17-L1 R4）
        放在「AI 网关」之前：它属于日常会改的设置，而不是只读的网关信息。
-       持久化在 config.json 的 downloadDir；留空 = null = 回落浏览器下载。 */
+       持久化在 config.json 的 downloadDir；留空 = null = 用默认目录
+       （0.4.0 E1 后默认目录真的会被用，不再需要先去点一遍「用默认目录」）。 */
     const blockDownloads = el("section", { className: "settings-block", "data-block": "downloads" });
     blockDownloads.appendChild(el("h3", { className: "settings-block-title" }, "下载与导出"));
     blockDownloads.appendChild(

@@ -85,6 +85,9 @@ test("AC1：GET /api/config 返回 downloadDir:null + downloadDirDefault（本�
     const body = await response.json();
     assert.equal(body.downloadDir, null);
     assert.equal(body.downloadDirDefault, defaultDownloadDir());
+    // 0.4.0 E1：未设目录时，`downloadDirEffective` 必须就是默认目录 ——
+    // 前端与用户不必先去设置页点一遍「用默认目录」。
+    assert.equal(body.downloadDirEffective, defaultDownloadDir());
     assert.ok(
       body.downloadDirDefault.startsWith(os.homedir()),
       `downloadDirDefault 必须在当前用户家目录下（实际 ${body.downloadDirDefault}）`,
@@ -138,21 +141,28 @@ test("AC2：PUT 一个绝对路径 → 200，读回来是同一个目录（尾�
     assert.equal(body.downloadDir, downloadDir);
     const view = await (await api("/api/config")).json();
     assert.equal(view.downloadDir, downloadDir);
+    // E1：显式设了目录时 `downloadDirEffective` 不能变成默认目录。
+    assert.equal(view.downloadDirEffective, downloadDir);
   });
 });
 
 /* ============================ R3（远程） ============================= */
 
-test("R3：远程保存未设置目录 → 200 {ok:false, NO_DOWNLOAD_DIR}（不白连一次 SSH）", async () => {
+/* 0.4.0 E1：“未设目录”不再等于“拒绝落盘”：readDownloadDir() 会把它解释成
+ * defaultDownloadDir()。下面这条用例因此从“200 {ok:false, NO_DOWNLOAD_DIR}”
+ * 改成“不白连一次 SSH”。主机不存在时返回码是 404 HOST_NOT_FOUND（不再
+ * 在“有没有目录”这一步就停住）—— 这正好证明目录这一关已经过了。 */
+test("E1：远程保存未设置目录 → 不再 NO_DOWNLOAD_DIR（走默认目录，主机不存在时 404）", async () => {
   await withService(async ({ api }) => {
     const response = await api("/api/hosts/h-unknown/fs/save", {
       method: "POST",
       body: JSON.stringify({ path: "/remote/a.txt" }),
     });
-    assert.equal(response.status, 200);
     const body = await response.json();
-    assert.equal(body.ok, false);
-    assert.equal(body.code, "NO_DOWNLOAD_DIR");
+    assert.notEqual(body.code, "NO_DOWNLOAD_DIR", "未设目录必须解释成默认目录，而不是拒绝落盘");
+    // 默认目录已经就绪 → 不再卡在 NO_DOWNLOAD_DIR 分支，而是进到了“清主机”那一层。
+    assert.equal(response.status, 404);
+    assert.equal(body.code, "HOST_NOT_FOUND");
   });
 });
 
@@ -207,13 +217,41 @@ test("AC7：POST /api/logs/export-to-dir 落盘，内容与 GET /api/logs/export
   });
 });
 
-test("AC7：未设置目录时 POST /api/logs/export-to-dir → 400 NO_DOWNLOAD_DIR", async () => {
-  await withService(async ({ api }) => {
-    const response = await api("/api/logs/export-to-dir", { method: "POST", body: "{}" });
-    assert.equal(response.status, 400);
-    const body = await response.json();
-    assert.equal(body.code, "NO_DOWNLOAD_DIR");
-  });
+/* 0.4.0 E1：未设目录时导出日志也走默认目录。
+ *
+ * **不污染用户家目录**的做法：把 `os.homedir()` 的来源环境变量（win32 用
+ * USERPROFILE，POSIX 用 HOME）临时指到临时 root，于是 defaultDownloadDir()
+ * 本身就在临时目录里 —— 服务端用的是真 fs，没有额外注入。
+ * 断言：savedPath 以 defaultDownloadDir() 开头，且文件真的存在。 */
+test("E1：未设置目录 → POST /api/logs/export-to-dir 走默认目录（不再 400）", async () => {
+  const fakeHome = await mkdtemp(path.join(os.tmpdir(), "mt-l1-default-"));
+  const previousProfile = process.env.USERPROFILE;
+  const previousHome = process.env.HOME;
+  process.env.USERPROFILE = fakeHome;
+  process.env.HOME = fakeHome;
+  try {
+    const defaultDir = defaultDownloadDir();
+    assert.ok(defaultDir.startsWith(fakeHome), "默认目录必须在临时家目录下");
+    await withService(async ({ api }) => {
+      const response = await api("/api/logs/export-to-dir", { method: "POST", body: "{}" });
+      assert.equal(response.status, 200, "未设目录不能再 400");
+      const body = await response.json();
+      assert.equal(body.ok, true);
+      assert.notEqual(body.code, "NO_DOWNLOAD_DIR");
+      assert.ok(
+        body.savedPath.startsWith(defaultDir),
+        `savedPath 必须落在默认目录下（实际 ${body.savedPath}）`,
+      );
+      const written = await readFile(body.savedPath, "utf8");
+      assert.ok(written.length > 0, "文件必须真的写出来了");
+    });
+  } finally {
+    if (previousProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await rm(fakeHome, { recursive: true, force: true });
+  }
 });
 
 test("AC7：目录写不进去 → 500 LOGS_EXPORT_FAILED（不带 stack）", async () => {
@@ -233,9 +271,24 @@ test("AC7：目录写不进去 → 500 LOGS_EXPORT_FAILED（不带 stack）", as
 
 test("AC8：POST /api/fs/reveal —— 范围内交给注入的 spawn（`/select,<path>`），范围外 400", async () => {
   const calls = [];
+  // 0.4.0 E2：revealPath 现在要等 `exit`；fake child 必须能派发这个事件。
+  // 不真开窗口（注入的 spawn 什么也不做），直接模拟“系统说成功了”。
   const revealSpawn = (command, args, options) => {
     calls.push({ command, args, options });
-    return { unref() {} };
+    const listeners = new Map();
+    const child = {
+      on(event, cb) {
+        if (!listeners.has(event)) listeners.set(event, []);
+        listeners.get(event).push(cb);
+        return child;
+      },
+      unref() {},
+      emit(event, ...payload) {
+        for (const cb of listeners.get(event) || []) cb(...payload);
+      },
+    };
+    queueMicrotask(() => child.emit("exit", 0));
+    return child;
   };
   await withService(
     async ({ api, putConfig, workDir, downloadDir }) => {
@@ -286,20 +339,120 @@ test("AC8：POST /api/fs/reveal —— 范围内交给注入的 spawn（`/select
   );
 });
 
-test("AC8：未设置目录时 POST /api/fs/reveal 一律 400（不 spawn）", async () => {
-  const calls = [];
+/* 0.4.0 E2：fake spawn 报 ENOENT → 服务端必须回 500 REVEAL_NO_COMMAND。
+ * 旧实现对这条是无条件 200（“提示已打开、窗口没出来”的根因）。
+ *
+ * 这里会把真下载目录建出来（临时目录下的 downloads），不碰用户家目录。 */
+test("E2：POST /api/fs/reveal —— spawn 报 ENOENT → 500 REVEAL_NO_COMMAND", async () => {
+  const revealSpawn = () => {
+    const listeners = new Map();
+    const child = {
+      on(event, cb) {
+        if (!listeners.has(event)) listeners.set(event, []);
+        listeners.get(event).push(cb);
+        return child;
+      },
+      unref() {},
+      emit(event, ...payload) {
+        for (const cb of listeners.get(event) || []) cb(...payload);
+      },
+    };
+    queueMicrotask(() =>
+      child.emit("error", Object.assign(new Error("spawn nope ENOENT"), { code: "ENOENT" })),
+    );
+    return child;
+  };
   await withService(
-    async ({ api, workDir }) => {
+    async ({ api, putConfig, downloadDir }) => {
+      await mkdir(downloadDir, { recursive: true });
+      const savedPath = path.join(downloadDir, "r.txt");
+      await writeFile(savedPath, "r", "utf8");
+      await putConfig({ downloadDir });
+
       const response = await api("/api/fs/reveal", {
         method: "POST",
-        body: JSON.stringify({ path: path.join(workDir, "a.txt") }),
+        body: JSON.stringify({ path: savedPath }),
       });
-      assert.equal(response.status, 400);
-      assert.equal((await response.json()).code, "REVEAL_OUT_OF_SCOPE");
-      assert.equal(calls.length, 0);
+      assert.equal(response.status, 500, "失败不能再用 200（那会让前端提示已打开）");
+      const body = await response.json();
+      assert.equal(body.ok, false);
+      assert.equal(body.code, "REVEAL_NO_COMMAND");
+      assert.match(body.userText, /找不到打开文件夹的程序/);
     },
-    { revealSpawn: (...args) => (calls.push(args), { unref() {} }) },
+    { revealSpawn },
   );
+});
+
+/* 0.4.0 E1：未设目录时 reveal 不再因为 `!dir` 就直接 400 ——
+ * readDownloadDir() 会给出默认目录，范围校验只看 isPathInside。
+ * （这条接替旧用例「未设目录一律 400（不 spawn）」，理由：默认目录已经是
+ *  真实生效的目录，所以本机文件面板里的 reveal 不能因此成为死路。）
+ *
+ * 不污染用户家目录的做法：把 `os.homedir()` 的来源环境变量（win32 用
+ * USERPROFILE，POSIX 用 HOME）临时指到一个临时 root，于是
+ * `defaultDownloadDir()` 落进临时目录 —— 文件、目录都是真路径，不需要在
+ * 路由里注入 fake fs。测完恢复。 */
+test("E1：未设置目录时也会 spawn（走默认目录，范围校验仍生效）", async () => {
+  const calls = [];
+  const revealSpawn = (command, args, options) => {
+    calls.push({ command, args, options });
+    const listeners = new Map();
+    const child = {
+      on(event, cb) {
+        if (!listeners.has(event)) listeners.set(event, []);
+        listeners.get(event).push(cb);
+        return child;
+      },
+      unref() {},
+      emit(event, ...payload) {
+        for (const cb of listeners.get(event) || []) cb(...payload);
+      },
+    };
+    queueMicrotask(() => child.emit("exit", 0));
+    return child;
+  };
+  const fakeHome = await mkdtemp(path.join(os.tmpdir(), "mt-l1-fakehome-"));
+  const previousProfile = process.env.USERPROFILE;
+  const previousHome = process.env.HOME;
+  process.env.USERPROFILE = fakeHome;
+  process.env.HOME = fakeHome;
+  try {
+    const defaultDir = defaultDownloadDir();
+    assert.ok(
+      defaultDir.startsWith(fakeHome),
+      `测试必须把 os.homedir() 重定向到临时目录（实际 ${defaultDir}）`,
+    );
+    await withService(
+      async ({ api }) => {
+        // 范围内：默认目录下的文件 → 必须已调 spawn（不再因为“没设目录”被挡）。
+        const inDefault = path.join(defaultDir, "e1.txt");
+        await mkdir(defaultDir, { recursive: true });
+        await writeFile(inDefault, "x", "utf8");
+        const ok = await api("/api/fs/reveal", {
+          method: "POST",
+          body: JSON.stringify({ path: inDefault }),
+        });
+        assert.equal(ok.status, 200, "默认目录里的文件应该能 reveal");
+        assert.equal(calls.length, 1, "未设目录也必须真的 spawn（走默认目录）");
+
+        // 范围外：仍然 400，且不再 spawn。
+        const outside = await api("/api/fs/reveal", {
+          method: "POST",
+          body: JSON.stringify({ path: path.join(fakeHome, "outside.txt") }),
+        });
+        assert.equal(outside.status, 400);
+        assert.equal((await outside.json()).code, "REVEAL_OUT_OF_SCOPE");
+        assert.equal(calls.length, 1, "范围外的路径绝不能触发 spawn");
+      },
+      { revealSpawn },
+    );
+  } finally {
+    if (previousProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousProfile;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await rm(fakeHome, { recursive: true, force: true });
+  }
 });
 
 /* ============================== 鉴权 ================================ */

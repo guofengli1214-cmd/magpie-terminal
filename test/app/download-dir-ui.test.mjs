@@ -44,6 +44,21 @@ test("R4：设置页下载 block 的 data-role 与文案（验收探针逐字用
   assert.ok(source.includes("用默认目录"), "「用默认目录」按钮");
 });
 
+test("E3：留空真的就用默认目录（hint 与 placeholder 都这么说）", async () => {
+  const source = await readSource("app/ui/settings-panel.js");
+  // 0.4.0 E1 之后「留空 = 用默认目录」是真实行为，文案不能再写「不会自动建目录」
+  // 「点用默认目录填进去（保存后生效）」这类误导。
+  assert.match(
+    source,
+    /留空就用这个目录：\$\{downloadDirDefault\}（下载和导出都会存到这里，第一次写盘时自动创建）。/,
+    "hint 文案必须与 E1 的真实行为一致",
+  );
+  assert.match(source, /`留空则使用 \$\{downloadDirDefault\}`/, "placeholder 要给出默认目录");
+  assert.ok(!source.includes("留空时不会自动建目录"), "旧 hint（说不会自动建目录）必须改掉");
+  // 「用默认目录」按钮保留（一键填成显式值仍有用），但不再自动保存。
+  assert.match(source, /function fillDefaultDownloadDir\(\)/);
+});
+
 test("R4：保存时把 downloadDir 一起 PUT（空 → null，不送空串）", async () => {
   const source = await readSource("app/ui/settings-panel.js");
   assert.match(source, /downloadDir:\s*downloadDirInput && downloadDirInput\.value\.trim\(\)\.length > 0/);
@@ -100,6 +115,21 @@ test("R4：文件面板有「打开所在文件夹」入口（files-reveal）且
   assert.match(source, /"data-role": "files-reveal"/);
   assert.match(source, /api\.revealPath\(targetPath\)/);
   assert.match(source, /"data-role": "files-saved-hint"/);
+});
+
+test("E3：没下载过文件时点「打开所在文件夹」不再静默（给 warn 提示）", async () => {
+  const source = await readSource("app/ui/file-panel.js");
+  const start = source.indexOf("async function revealSaved() {");
+  assert.ok(start > 0, "revealSaved 必须在");
+  const body = source.slice(start, source.indexOf("\n  }", start));
+  assert.match(
+    body,
+    /if \(!targetPath\) \{[\s\S]*?onNotice\("这次会话里还没下载过文件，先把一个文件下载下来再点这里。", "warn"\);\s*\n\s*return;/,
+    "targetPath 为空时必须提示，不许静默 return",
+  );
+  // 服务端的失败原因（result.userText）必须原样展示。
+  assert.match(body, /result\.userText/);
+  assert.match(body, /"warn"/);
 });
 
 test("AC6：批量下载汇总文案带目录（已保存 N 个文件到 <目录>）", async () => {
