@@ -542,7 +542,28 @@ export function attachWebSocket(opts) {
     };
 
     // TASK-V4-H §5.2：`sessionId` 帧字段是 AI 会话 id；不传就由 agent 按终端兜底。
-    const aiSessionId = typeof frame.sessionId === "string" ? frame.sessionId : "";
+    let aiSessionId = typeof frame.sessionId === "string" ? frame.sessionId : "";
+    if (aiSessionId) {
+      // 0.4.0 需求 8：传进来的 AI 会话必须属于目标终端，否则当没传（由 agent 按终端兜底）。
+      // 服务端第二道闸：前端就算传错了也不能让 A 的会话跑到 B 上执行命令。
+      let owner = null;
+      try {
+        owner = await aiSessions.terminalOf(aiSessionId);
+      } catch {
+        // 校验不了就照传（宁可让 agent 内部自己判，也不要因此让任务起不来）。
+        owner = null;
+      }
+      if (owner && sessionId && owner !== sessionId) {
+        log({
+          level: "warn",
+          code: "AGENT_RUN_FOREIGN_SESSION",
+          msg: "agent.run carried a session from another terminal; falling back to target terminal",
+          aiSessionId: aiSessionId.slice(0, 12),
+          targetTerminalId: String(sessionId).slice(0, 12),
+        });
+        aiSessionId = "";
+      }
+    }
 
     agent.start({
       requestId: frame.requestId,

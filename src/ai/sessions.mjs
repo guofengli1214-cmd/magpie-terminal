@@ -401,13 +401,36 @@ export function createSessionStore(opts = {}) {
     return readSession(id);
   }
 
-  /** 该终端最近的会话（没有返回 null）。 */
+  /**
+   * 该终端最近的**可用**会话（没有返回 null）。
+   *
+   * 0.4.0 需求 8：同一终端可能有多条会话（用户点过「新会话」）。
+   * 优先接回仍然 open 的那条最近会话；整组都 stopped 时才接最近的一条
+   * （让用户能接着问，而不是给他一条已经收尾的旧会话）。
+   */
   async function findByTerminal(terminalId) {
     if (typeof terminalId !== "string" || terminalId.length === 0) return null;
     const list = await listSessions({});
     const hits = list.filter((item) => item.terminalId === terminalId);
     if (hits.length === 0) return null;
-    return readSession(hits[0].id);
+    const open = hits.filter((item) => item.status !== "stopped");
+    return readSession((open.length > 0 ? open : hits)[0].id);
+  }
+
+  /** 该终端的所有会话摘要（按 updatedAt 降序），供前端切换终端时挑会话。 */
+  async function listByTerminal(terminalId) {
+    if (typeof terminalId !== "string" || terminalId.length === 0) return [];
+    const list = await listSessions({});
+    return list.filter((item) => item.terminalId === terminalId);
+  }
+
+  /** 这条会话绑在哪个终端上（没有会话或读失败 → null）。 */
+  async function terminalOf(sessionId) {
+    if (typeof sessionId !== "string" || sessionId.length === 0) return null;
+    const session = await readSession(sessionId);
+    return session && typeof session.terminalId === "string" && session.terminalId.length > 0
+      ? session.terminalId
+      : null;
   }
 
   /**
@@ -533,6 +556,8 @@ export function createSessionStore(opts = {}) {
     listSessions,
     getSession,
     findByTerminal,
+    listByTerminal,
+    terminalOf,
     appendMessage,
     upsertStep,
     renameSession,

@@ -359,7 +359,7 @@ export function createAgentRunner(opts = {}) {
 
   /**
    * 解析本轮用哪个服务端会话：
-   *   1) 显式给了 aiSessionId 且存在 → 用它
+   *   1) 显式给了 aiSessionId 且存在 → 用它（但它必须绑在同一个终端上，见下）
    *   2) 否则找该终端最近的会话（服务端兜底，卡片 §5.2）
    *   3) 都没有 → 新建（第一轮）
    */
@@ -370,6 +370,7 @@ export function createAgentRunner(opts = {}) {
         id: typeof aiSessionId === "string" && aiSessionId.length > 0 ? aiSessionId : "",
         round: 1,
         title: "",
+        reboundFrom: null,
       };
     }
     let existing = null;
@@ -382,6 +383,28 @@ export function createAgentRunner(opts = {}) {
       existing = await safe(sessions.findByTerminal(terminal.id), "AI_SESSION_READ_FAILED");
       if (existing) await waitPersisted(existing.id);
     }
+
+    // 0.4.0 需求 8：会话按终端隔离。
+    // 显式传进来的会话如果绑在别的终端上，绝不能拿来在目标终端上执行命令——
+    // 那会让 A 的上下文跑去控制 B。这里丢掉它，改走目标终端自己的会话。
+    let reboundFrom = null;
+    if (existing && terminal && typeof terminal.id === "string" && terminal.id.length > 0) {
+      const owner = typeof existing.terminalId === "string" ? existing.terminalId : "";
+      if (owner && owner !== terminal.id) {
+        reboundFrom = owner;
+        log({
+          level: "warn",
+          code: "AGENT_SESSION_TERMINAL_MISMATCH",
+          msg: "ai session belongs to another terminal, rebinding to target terminal",
+          aiSessionId: existing.id,
+          sessionTerminalId: owner.slice(0, 12),
+          targetTerminalId: terminal.id.slice(0, 12),
+        });
+        existing = await safe(sessions.findByTerminal(terminal.id), "AI_SESSION_READ_FAILED");
+        if (existing) await waitPersisted(existing.id);
+      }
+    }
+
     if (existing) {
       const userRounds = existing.messages.filter((item) => item.role === "user"); 
       const maxRound = existing.messages.reduce((max, item) => Math.max(max, Number(item.round) || 0), 0);
@@ -390,6 +413,7 @@ export function createAgentRunner(opts = {}) {
         id: existing.id,
         round: Math.max(maxRound, userRounds.length) + 1,
         title: existing.title,
+        reboundFrom,
       };
     }
     const created = await safe(
@@ -410,6 +434,7 @@ export function createAgentRunner(opts = {}) {
       id: created ? created.id : typeof aiSessionId === "string" ? aiSessionId : "",
       round: 1,
       title: created ? created.title : "",
+      reboundFrom,
     };
   }
 
@@ -924,9 +949,33 @@ export function createAgentRunner(opts = {}) {
       if (aiSession) byAiSession.set(aiSession, task);
       if (sessions && aiSession) sessions.markBusy(aiSession, true);
 
+      // 0.4.0 需求 8：跨终端改绑过就记一条，并在 agent.start 帧里告诉前端
+      // 「这一轮不再是你点的那条会话」（只有这一帧带 reboundFrom，其它帧形状不变）。
+      const reboundFrom = typeof resolved.reboundFrom === "string" && resolved.reboundFrom.length > 0
+        ? resolved.reboundFrom
+        : null;
+      if (reboundFrom) {
+        log({
+          level: "info",
+          code: "AGENT_SESSION_REBOUND",
+          msg: "agent task rebound to the target terminal's own ai session",
+          taskId,
+          aiSessionId: aiSession || null,
+          reboundFrom: reboundFrom.slice(0, 12),
+          targetTerminalId: terminal && typeof terminal.id === "string" ? terminal.id.slice(0, 12) : null,
+        });
+      }
+
       if (!sessions || !aiSession) {
         // 没有会话存储（老测试 / 降级）：保持「一问一跑」的单轮行为。
-        emit({ type: "agent.start", requestId, taskId, model: chosenModel, targetSessionId });
+        emit({
+          type: "agent.start",
+          requestId,
+          taskId,
+          model: chosenModel,
+          targetSessionId,
+          ...(reboundFrom ? { reboundFrom } : {}),
+        });
       } else {
         // 等上一轮的落盘链落地，否则本轮看不到上一轮的工具输出（AC1）。
         await waitPersisted(aiSession);
@@ -942,6 +991,7 @@ export function createAgentRunner(opts = {}) {
           targetSessionId,
           sessionTitle: resolved.title || "",
           round,
+          ...(reboundFrom ? { reboundFrom } : {}),
         });
       }
 

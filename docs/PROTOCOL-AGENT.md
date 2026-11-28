@@ -80,7 +80,11 @@ export const KNOWN_FIELDS = Object.freeze([
 
 ```ts
 // 任务开始（每条 agent.run 只会收到一次）
-{ type: "agent.start", requestId: string, taskId: string, model: string, targetSessionId: string }
+{ type: "agent.start", requestId: string, taskId: string, model: string, targetSessionId: string,
+  sessionTitle?: string, round?: number,
+  // 0.4.0 需求 8：这次跑的是「从别的终端改绑过来」的会话时出现，值是原会话所属的终端 id。
+  // 只有这一帧可能带它，其它帧形状不变（见 §6.5）。
+  reboundFrom?: string }
 
 // 一步的生命周期（同一 stepId 会多次推送，前端按 stepId upsert）
 { type: "agent.step", requestId: string, taskId: string,
@@ -551,6 +555,29 @@ export function resolveApproval({ approvalId, approved, scope }) {
 **0.4.0 需求 7：WS 断开不再停任务。** 断线时服务端只把该 socket 的会话标成 orphaned，
 任务本身继续跑（终端命令照常执行、审批倒计时不重置）。重连后用 `agent.attach{aiSessionId}`
 接管：出口换成新 socket，并回一帧 `agent.state` 让前端恢复视图（见 §3.1 / §3.2）。
+
+---
+
+## 6.5 会话归属（0.4.0 需求 8）
+
+一条 AI 会话（`src/ai/sessions.mjs` 里的 `s-xxxxxxxx`）从创建那一刻就**绑在一个终端上**
+（`terminalId`，就是那一侧的 PTY/SSH 会话 id）。规则三条：
+
+1. **一条会话只服务它绑定的那个终端。** 跨终端使用会被拦：
+   - `ws.mjs` 的 `handleAgentRun` 先查 `sessionId` 帧字段的归属（服务端第二道闸）：
+     属于别的终端就当没传（日志 `AGENT_RUN_FOREIGN_SESSION`），由 agent 按目标终端兜底；
+   - 即使绕过 ws 直接调 `agent.start({ aiSessionId: 别的终端的会话 })`，`resolveSession`
+     也会丢掉它、改走目标终端自己的会话（日志 `AGENT_SESSION_TERMINAL_MISMATCH`）。
+     所以「A 的上下文控制 B」在服务端不可能发生。
+2. **同一终端可以有多条会话**（用户点过「新会话」）。服务端按终端兜底时：
+   先在该终端的所有会话里挑 `status !== "stopped"` 的最近一条；整组都 stopped 时
+   才退回过最近的一条（让用户能接着问）。`listByTerminal(terminalId)` 给出该终端的
+   全部会话摘要（按 `updatedAt` 降序），供前端切换终端时挑会话；
+   `terminalOf(sessionId)` 给出「这条会话绑在哪个终端上」（读不到就是 `null`）。
+3. **`agent.start` 帧可能带 `reboundFrom`**：值为「原会话所属的终端 id」，表示这一轮
+   请求本来是别的终端的会话、已被改绑到目标终端自己的会话上（同时服务端记一条
+   `AGENT_SESSION_REBOUND`）。前端可以据此提示用户「这条会话属于另一个终端，已为你
+   切到当前终端的会话」。没改绑时这个字段**不出现**。
 
 ---
 
