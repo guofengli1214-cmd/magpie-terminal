@@ -89,9 +89,13 @@ export const KNOWN_FIELDS = Object.freeze([
 // 一步的生命周期（同一 stepId 会多次推送，前端按 stepId upsert）
 { type: "agent.step", requestId: string, taskId: string,
   stepId: string, index: number,        // index 从 1 开始
-  kind: "command" | "note",             // note = 模型的纯文字说明
+  kind: "command" | "note" | "edit",   // note = 模型的纯文字说明；edit = 改文件（0.4.0 需求 8）
   status: "pending" | "running" | "awaiting" | "done" | "failed" | "denied" | "skipped",
   command?: string, why?: string,
+  // 0.4.0 需求 8：kind="edit" 时带 path / editPath / diff（命令步骤不带这三个字段）。
+  path?: string,                        // 被改文件的完整路径
+  editPath?: string,                    // 与 path 同值（落盘字段名，见 §6.8）
+  diff?: object,                        // lineDiff() 的返回，见 §6.7
   output?: string,                      // 已 strip ANSI、已截断到 4000 字符（头部 1000 + 尾部 3000）
   exitCode?: number | null,
   durationMs?: number,
@@ -107,6 +111,9 @@ export const KNOWN_FIELDS = Object.freeze([
 // 需要用户确认（一个 stepId 只会收到一次）
 { type: "agent.approval", requestId: string, taskId: string, stepId: string,
   approvalId: string, command: string, why: string,
+  // 0.4.0 需求 8：改文件的确认卡。命令确认时是 "command" / null / null
+  // （command 字段在编辑时是空串 ""，不是 undefined）。
+  kind: "command" | "edit", path: string | null, diff: object | null,
   // 下面四个审阅字段：任何 autonomy 档位都会有值（strict 也照跑审阅），
   // 只有审阅调用失败 / 超时时才是 null（此时角标置灰，一律要求用户确认）。
   risk: "safe" | "caution" | "danger" | null,   // 审阅 AI 的结论
@@ -578,6 +585,101 @@ export function resolveApproval({ approvalId, approved, scope }) {
    请求本来是别的终端的会话、已被改绑到目标终端自己的会话上（同时服务端记一条
    `AGENT_SESSION_REBOUND`）。前端可以据此提示用户「这条会话属于另一个终端，已为你
    切到当前终端的会话」。没改绑时这个字段**不出现**。
+
+---
+
+## 6.7 edit_file 与差异预览（0.4.0 需求 8）
+
+AI 不再只能跑命令：`edit_file` 直接改用户机器上的**文本文件**（走 SFTP，因为本机 PTY 已删、
+所有文件读写都走远程主机）。它的安全关口与 `run_command` 完全一样 —— **改之前必须让用户
+看到将要改什么**，所以确认卡里带的是 `diff` 而不是命令字符串。
+
+```js
+edit_file: tool({
+  description: "修改用户机器上的一个文本文件：改完先给用户看差异，用户同意后才真正写入。",
+  inputSchema: z.object({
+    path: z.string(),                 // 完整路径，不要 ~ 或相对路径
+    why: z.string(),                  // 这处改动是为了什么（大白话）
+    oldText: z.string().optional(),   // 要替换的原文本：必须逐字出现且只出现一次
+    newText: z.string().optional(),   // 替换成的新文本
+    content: z.string().optional(),   // 整篇重写（与 oldText/newText 二选一）
+  }),
+})
+```
+
+执行顺序（**顺序本身是契约**）：
+
+1. 参数校验（`INVALID_INPUT`）：没给 path / 两组都给 / 都没给；只给 `oldText` 按删除处理。
+2. 系统目录硬拒（`PROTECTED_PATH`）：`isProtectedTarget(path, cwd)` 命中就**不进确认流程**。
+3. 主机校验（`REMOTE_ONLY`）：`terminal.hostId` 为空直接拒 —— 改文件只能走远程主机。
+4. 读原内容：文件不存在**不算错误**（当新建空文件）；`error.code === "NOT_TEXT"` 才拒。
+5. 算新内容：`oldText` 找不到 → `NOT_FOUND`；出现多次 → `AMBIGUOUS`（要求更长的上下文）。
+6. 新内容与原文完全一致 → `{ ok, unchanged: true }`，**不发帧、不落步骤、不写盘**。
+7. 还没同意就绝不写：`writeRemoteFile` 只在用户点同意（或「剩下的都自动执行」）之后调用一次。
+
+**确认卡（`agent.approval`）的三个新字段**：
+
+| 字段 | 命令确认 | 改文件确认 |
+|---|---|---|
+| `kind` | `"command"` | `"edit"` |
+| `path` | `null` | 被改文件的完整路径 |
+| `diff` | `null` | `lineDiff(before, after)` 的返回 |
+
+`agent.step` 的 `kind` 因此新增一个取值 `"edit"`；它的帧里额外带 `path` / `editPath` / `diff`。
+
+**`diff` 的形状**（`src/ai/diff.mjs` 的 `lineDiff(before, after)`，纯函数、无第三方库）：
+
+```js
+{
+  hunks: Array<{ op: "ctx" | "add" | "del",
+                 oldLine: number | null,   // 1 起；add 行是 null
+                 newLine: number | null,   // 1 起；del 行是 null
+                 text: string }>,          // 原始行，不带行号前缀
+  added: number,
+  removed: number,
+  truncated: boolean,
+}
+```
+
+三条退化规则（前端不用自己再裁）：
+
+- 任一侧超过 **5000 行**：只对前 2000 行 + 后 2000 行做 LCS，中间插一条
+  `{op:"ctx", oldLine:null, newLine:null, text:"…（中间 N 行未展开）…"}`，`truncated:true`；
+- 连续 `ctx` 超过 **6 行**：只留变化点前后各 3 行，中间压成一条 `{op:"ctx", …, text:"…"}`；
+- `hunks` 上限 **400 条**，超出截断并置 `truncated:true`。
+
+---
+
+## 6.8 步骤落盘的审阅字段（0.4.0 需求 8）
+
+`src/ai/sessions.mjs` 的 `steps[]` 里，每一步除了 `stepId` / `command` / `status` / `output` /
+`startedAt` / `endedAt` / `round`，还多了三样：
+
+```js
+steps: [{
+  editPath: string,      // 被改文件的完整路径；命令步骤是 ""
+  diff: object | null,   // lineDiff 的返回；命令步骤是 null（>64 KB 时只留前 200 条 hunks 并置 truncated）
+  review: {
+    decision:    "auto" | "confirm",   // 这一步是自动放行还是问了用户
+    reason:      string | null,        // 为什么这么判（**自动放行也必须有值**）
+    hit:         string | null,        // 命中了哪条判定分支（judge 的 hit）
+    risk:        "safe" | "caution" | "danger" | null,
+    effect:      string | null,
+    confirmWhy:  string | null,
+    reversible:  boolean | null,
+    aligned:     boolean | null,       // 审阅认为是否符合用户意图
+    justification: string | null,      // 审阅的一句话依据
+    tier:        string | null,        // "normal" / "blacklist" / "catastrophic" / "edit" / "edit-auto"
+    guardOk:     boolean | null,       // 静态护栏是否通过
+    reviewModel: string | null,        // 审的是哪个模型；编辑步骤是 null（不走 judge）
+  } | null,
+}]
+```
+
+**为什么自动放行也要写 reason**：用户重开会话时看到的每一步都会带「为什么没问我」——
+白名单命中就写白名单，审阅放行就写审阅依据，`scope="rest"` 越过确认时写
+`"用户已选择剩下的都自动执行"` 并额外带 `review.forcedBy = "autoRest"`。
+没有 reason 的自动放行等于事后无法解释，这条是硬要求。
 
 ---
 

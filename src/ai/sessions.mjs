@@ -115,6 +115,10 @@ function normalizeSession(raw, id) {
           startedAt: Number.isFinite(item.startedAt) ? item.startedAt : now,
           endedAt: Number.isFinite(item.endedAt) ? item.endedAt : null,
           round: Number.isFinite(item.round) ? item.round : index + 1,
+          // 0.4.0 需求 8：改文件的步骤额外带这三样（旧会话文件里没有 → null / ""）。
+          diff: item.diff && typeof item.diff === "object" ? item.diff : null,
+          editPath: text(item.editPath),
+          review: item.review && typeof item.review === "object" ? item.review : null,
         }))
     : [];
   return {
@@ -138,6 +142,35 @@ function normalizeSession(raw, id) {
 /** 文件字节数（用于 512 KB 判定）。 */
 function byteLength(value) {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+/** 单步 diff 的体积上限（落盘前护栏，见 upsertStep）。 */
+export const STEP_DIFF_MAX_BYTES = 64 * 1024;
+/** 超限时保留的 hunks 条数。 */
+export const STEP_DIFF_KEEP_HUNKS = 200;
+
+/**
+ * 把一份 diff 收到 64 KB 以内（0.4.0 需求 8）。
+ *
+ * 大文件的 diff 可能几百 KB，直接写进会话文件会撞单会话 512 KB 上限、
+ * 把同一会话里的对话一起裁掉。所以超限时只留 hunks 前 200 条并置 truncated。
+ * 不传 diff / 传非对象 → null（旧步骤与命令步骤都是 null）。
+ */
+function fitDiff(value) {
+  if (!value || typeof value !== "object") return null;
+  let size = 0;
+  try {
+    size = JSON.stringify(value).length;
+  } catch {
+    return null;
+  }
+  if (size <= STEP_DIFF_MAX_BYTES) return value;
+  const hunks = Array.isArray(value.hunks) ? value.hunks.slice(0, STEP_DIFF_KEEP_HUNKS) : [];
+  return {
+    ...value,
+    hunks,
+    truncated: true,
+  };
 }
 
 /**
@@ -463,13 +496,24 @@ export function createSessionStore(opts = {}) {
 
   /**
    * 按 stepId upsert 一步（agent.step 的多次推送只留一条）。
+   *
+   * 可选字段里 `diff` / `editPath` / `review` 是 0.4.0 需求 8 加的（改文件）：
+   * - `diff`：`lineDiff()` 的返回（hunks / added / removed / truncated），确认卡与气泡共用；
+   * - `editPath`：被改的那个文件的完整路径（命令步骤没有这个字段）；
+   * - `review`：本步的审阅结论（decision / reason / risk / …），自动放行也必须有 reason。
+   *
    * @param {string} id
    * @param {{stepId:string, command?:string, decision?:"auto"|"confirm", status?:string,
-   *          output?:string, startedAt?:number, endedAt?:number|null, round?:number}} step
+   *          output?:string, startedAt?:number, endedAt?:number|null, round?:number,
+   *          diff?:object|null, editPath?:string, review?:object|null}} step
    */
   async function upsertStep(id, step) {
     const input = step && typeof step === "object" ? step : {};
     if (typeof input.stepId !== "string" || input.stepId.length === 0) return null;
+    // 体积护栏：一整个 diff 不能无上限地写进会话文件（单会话上限 512 KB）。
+    const diff = fitDiff(input.diff);
+    const editPath = text(input.editPath);
+    const review = input.review && typeof input.review === "object" ? input.review : null;
     return mutate(id, (session) => {
       const existing = session.steps.find((item) => item.stepId === input.stepId);
       if (existing) {
@@ -479,6 +523,9 @@ export function createSessionStore(opts = {}) {
         if (typeof input.output === "string") existing.output = input.output;
         if (Number.isFinite(input.endedAt)) existing.endedAt = input.endedAt;
         if (Number.isFinite(input.round)) existing.round = input.round;
+        if (diff) existing.diff = diff;
+        if (typeof input.editPath === "string") existing.editPath = editPath;
+        if (review) existing.review = review;
         return session;
       }
       session.steps.push({
@@ -490,6 +537,9 @@ export function createSessionStore(opts = {}) {
         startedAt: Number.isFinite(input.startedAt) ? input.startedAt : now(),
         endedAt: Number.isFinite(input.endedAt) ? input.endedAt : null,
         round: Number.isFinite(input.round) ? input.round : 1,
+        diff,
+        editPath,
+        review,
       });
       return session;
     });

@@ -34,6 +34,9 @@ import { judge } from "./judge.mjs";
 import { catastrophicReason } from "../policy/forbidden.mjs";
 import { buildContext } from "./context.mjs";
 import { OUTPUT_MAX_CHARS } from "./runner.mjs";
+import { readRemoteFile, writeRemoteFile, statRemote } from "../ssh/fs.mjs";
+import { isProtectedTarget } from "../policy/protected-paths.mjs";
+import { lineDiff } from "./diff.mjs";
 
 /** 审批等待上限（PROTOCOL §6.3）。 */
 export const APPROVAL_TIMEOUT_MS = 600000;
@@ -73,6 +76,16 @@ export const AGENT_HISTORY_RULES = [
   "· 需要新信息就继续调 run_command；不需要就别为了凑步数重复跑上文的命令。",
 ].join("\n");
 
+/** 改文件规则（0.4.0 需求 8）。刻意用 `· ` 而不是编号：
+ *  PROTOCOL §6.2 的「硬性规则十条」是逐字契约，编辑规则不能混进那份编号里。 */
+export const AGENT_EDIT_RULES = [
+  "## 改文件",
+  "· 要改用户机器上的文件，用 edit_file 工具，不要用 shell 里的 sed / echo > / tee 去改。",
+  "· 改已有文件优先传 oldText + newText（只替换这一段，oldText 必须在文件里逐字出现且只出现一次）；整篇重写才传 content。",
+  "· 应用会先把改动算成差异给用户看，用户同意后才真正写入，所以 why 要写清楚这一处改动是为了什么。",
+  "· 不要为了「看起来改完了」而重复提交同一处修改；写完就读回来确认。",
+].join("\n");
+
 /** EXEC_UNSUPPORTED 时追加给模型的一句（PROTOCOL §4.4）。 */
 const UNSUPPORTED_HINT =
   "\n\n注意：这个终端不支持自动执行（EXEC_UNSUPPORTED）。不要再调用 run_command，改为只用文字回答，并把需要用户自己运行的命令列出来。";
@@ -88,7 +101,7 @@ export function buildAgentSystemPrompt(config) {
     typeof conf.basePrompt === "string" && conf.basePrompt.trim().length > 0
       ? conf.basePrompt
       : DEFAULT_BASE_PROMPT;
-  return [base, "", AGENT_HARD_RULES, "", AGENT_HISTORY_RULES].join("\n");
+  return [base, "", AGENT_HARD_RULES, "", AGENT_EDIT_RULES, "", AGENT_HISTORY_RULES].join("\n");
 }
 
 let cachedProvider = null;
@@ -233,6 +246,7 @@ export function extractReasoning(result) {
  * @param {object} opts.runner createCommandRunner() 的返回值
  * @param {object} [opts.sessions] src/ai/sessions.mjs 的会话存储（不给就退化成不落盘）
  * @param {object} [opts.config] 默认配置（每次 start 可覆盖）
+ * @param {object} [opts.fs] 远端文件实现（默认 ../ssh/fs.mjs；仅供测试注入）
  * @param {Function} [opts.generateTextFn] 仅供测试注入
  * @param {Function} [opts.streamTextFn] 仅供测试注入（默认走真 streamText）
  * @param {Function} [opts.judgeFn] 仅供测试注入
@@ -249,6 +263,14 @@ export function createAgentRunner(opts = {}) {
         ? opts.generateText
         : null;
   const judgeFn = typeof opts.judgeFn === "function" ? opts.judgeFn : judge;
+  /**
+   * 远端文件读写（0.4.0 需求 8：edit_file 走 SFTP）。
+   * 可注入：单测不能连真的 SSH 主机。
+   */
+  const fsImpl =
+    opts.fs && typeof opts.fs === "object" ? opts.fs : { readRemoteFile, writeRemoteFile, statRemote };
+  const readFileFn = typeof fsImpl.readRemoteFile === "function" ? fsImpl.readRemoteFile : readRemoteFile;
+  const writeFileFn = typeof fsImpl.writeRemoteFile === "function" ? fsImpl.writeRemoteFile : writeRemoteFile;
 
   /** approvalId -> { resolve, timer, stepId, taskId, frame } */
   const pending = new Map();
@@ -514,6 +536,9 @@ export function createAgentRunner(opts = {}) {
       stepId,
       command,
       why,
+      kind,
+      path,
+      diff,
       risk,
       effect,
       confirmWhy,
@@ -540,8 +565,14 @@ export function createAgentRunner(opts = {}) {
           taskId,
           stepId,
           approvalId,
-          command,
+          command: typeof command === "string" ? command : "",
           why: typeof why === "string" ? why : "",
+          // 0.4.0 需求 8：改文件的确认卡。命令确认时三个字段分别是
+          // "command" / null / null；command 缺值时给空串（不是 undefined），
+          // 前端旧代码读 frame.command 不会多一种状态。
+          kind: typeof kind === "string" ? kind : "command",
+          path: typeof path === "string" && path.length > 0 ? path : null,
+          diff: diff && typeof diff === "object" ? diff : null,
           // 审阅结论：任何档位都有值；审阅失败时四个字段都是 null（角标置灰）。
           risk: risk === undefined ? null : risk,
           effect: effect === undefined ? null : effect,
@@ -634,7 +665,29 @@ export function createAgentRunner(opts = {}) {
         // TASK-FIX17-J：这里必须用 catastrophicReason —— 用 forbiddenReason 会把
         // 普通黑名单（git push --force / git reset --hard 一类）也当成可直接跑，
         // 等于绕开审阅与护栏。判定不靠 reason 文本前缀（那太脆）。
-        if (!auto && autoRest && catastrophicReason(command) === null) auto = true;
+        const forcedByAutoRest = !auto && autoRest && catastrophicReason(command) === null;
+        if (forcedByAutoRest) auto = true;
+
+        // 0.4.0 需求 8：审阅结论落盘。六处 recordStep 共用这一份（不在每处现算）。
+        // 重点：**自动放行也必须有 reason** —— 重开会话要能回答「为什么没问我」。
+        const reviewRecord = {
+          decision: auto ? "auto" : "confirm",
+          reason: verdict.reason ?? null,
+          hit: verdict.hit ?? null,
+          risk: verdict.risk ?? null,
+          effect: verdict.effect ?? null,
+          reversible: typeof verdict.reversible === "boolean" ? verdict.reversible : null,
+          aligned: typeof verdict.aligned === "boolean" ? verdict.aligned : null,
+          justification: verdict.justification ?? null,
+          tier: verdict.tier ?? null,
+          guardOk: verdict.guardOk ?? null,
+          reviewModel: verdict.reviewModel ?? null,
+        };
+        if (forcedByAutoRest) {
+          // 「剩下的都自动执行」越过了确认，但 tier / risk 仍是命令本身的事实。
+          reviewRecord.reason = "用户已选择剩下的都自动执行";
+          reviewRecord.forcedBy = "autoRest";
+        }
 
         emit({
           type: "agent.step",
@@ -653,6 +706,7 @@ export function createAgentRunner(opts = {}) {
           decision: auto ? "auto" : "confirm",
           status: auto ? "running" : "awaiting",
           startedAt: Date.now(),
+          review: reviewRecord,
         });
 
         if (!auto) {
@@ -671,7 +725,7 @@ export function createAgentRunner(opts = {}) {
           });
           if (stopped || answer.aborted) {
             emit({ type: "agent.step", requestId, taskId, stepId, index, kind: "command", status: "skipped", command, why });
-            recordStep({ stepId, command, decision: "confirm", status: "skipped", endedAt: Date.now() });
+            recordStep({ stepId, command, decision: "confirm", status: "skipped", endedAt: Date.now(), review: reviewRecord });
             return { denied: true, aborted: true, userText: "任务已停止，不要再执行任何命令。" };
           }
           if (!answer.approved) {
@@ -687,7 +741,7 @@ export function createAgentRunner(opts = {}) {
               why,
               userText: answer.timeout ? "等你确认超时了，这条没有执行。" : DENIED_USER_TEXT,
             });
-            recordStep({ stepId, command, decision: "confirm", status: "denied", endedAt: Date.now() });
+            recordStep({ stepId, command, decision: "confirm", status: "denied", endedAt: Date.now(), review: reviewRecord });
             return { denied: true, userText: DENIED_USER_TEXT };
           }
           if (answer.scope === "rest") autoRest = true;
@@ -702,7 +756,7 @@ export function createAgentRunner(opts = {}) {
             command,
             why,
           });
-          recordStep({ stepId, command, decision: "confirm", status: "running" });
+          recordStep({ stepId, command, decision: "confirm", status: "running", review: reviewRecord });
         }
 
         // 2. 执行
@@ -749,6 +803,7 @@ export function createAgentRunner(opts = {}) {
             status: "failed",
             output: failedOutput,
             endedAt: Date.now(),
+            review: reviewRecord,
           });
           if (code === "EXEC_UNSUPPORTED") {
             return { error: code, userText: `${userText}${UNSUPPORTED_HINT}` };
@@ -780,6 +835,7 @@ export function createAgentRunner(opts = {}) {
           status,
           output,
           endedAt: Date.now(),
+          review: reviewRecord,
         });
 
         return {
@@ -788,6 +844,274 @@ export function createAgentRunner(opts = {}) {
           truncated: runResult.truncated === true,
           ...(runResult.userText ? { userText: runResult.userText } : {}),
         };
+      },
+    });
+
+    // 0.4.0 需求 8：改文件。与 run_command 的区别：不走 judge（judge 只吃命令字符串），
+    // 审阅结论写死为 confirm；改前先把 diff 算出来发进确认卡。
+    const editFileTool = tool({
+      description: "修改用户机器上的一个文本文件：改完先给用户看差异，用户同意后才真正写入。",
+      inputSchema: z.object({
+        path: z.string().describe("要修改的文件的完整路径，不要用 ~ 或相对路径"),
+        why: z.string().describe("用大白话说明这处改动是为了什么，给完全不懂命令行的用户看"),
+        oldText: z.string().optional().describe("要被替换掉的原文本，必须与文件里的内容逐字一致且只出现一次"),
+        newText: z.string().optional().describe("替换成的新文本，配合 oldText 使用"),
+        content: z.string().optional().describe("整篇新内容，只有整篇重写时才用；与 oldText/newText 二选一"),
+      }),
+      execute: async ({ path, why, oldText, newText, content }) => {
+        if (stopped || controller.signal.aborted) {
+          return { denied: true, aborted: true, userText: "任务已停止，不要再改任何文件。" };
+        }
+
+        // 1. 参数校验（先拦明显的调用错误，不要去读盘）。
+        if (typeof path !== "string" || path.trim().length === 0) {
+          return { error: "INVALID_INPUT", userText: "没有给文件路径。" };
+        }
+        const hasContent = typeof content === "string";
+        const hasReplacement = typeof oldText === "string" || typeof newText === "string";
+        if (hasContent && hasReplacement) {
+          return { error: "INVALID_INPUT", userText: "oldText/newText 和 content 只能给一组。" };
+        }
+        if (!hasContent && !hasReplacement) {
+          return { error: "INVALID_INPUT", userText: "既没有给 content，也没有给 oldText/newText。" };
+        }
+        // 只给 oldText（要删掉这一段）：按删除处理。
+        const replacement = typeof newText === "string" ? newText : "";
+
+        // 2. 系统目录硬拒（不进确认流程）。
+        const guard = isProtectedTarget(path, context && context.cwd);
+        if (guard.protected) {
+          return {
+            error: "PROTECTED_PATH",
+            userText: `这个位置是系统目录（${guard.reason || "受保护"}），我不能改。`,
+          };
+        }
+
+        // 3. 必须是远程主机（本机 PTY 已删，所有文件读写都走 SFTP）。
+        const hostId = terminal && terminal.hostId;
+        if (typeof hostId !== "string" || hostId.length === 0) {
+          return { error: "REMOTE_ONLY", userText: "这个终端没有连到远程主机，改文件要走远程主机。" };
+        }
+
+        // 4. 读原内容。文件不存在不算错误（新建），交给写入阶段暴露真实错误。
+        let before = "";
+        let existed = false;
+        try {
+          const got = await readFileFn(hostId, path);
+          before = got && typeof got.content === "string" ? got.content : "";
+          existed = true;
+        } catch (error) {
+          if (error && error.code === "NOT_TEXT") {
+            return { error: "NOT_TEXT", userText: "这个文件不是纯文本，我不能改。" };
+          }
+        }
+
+        // 5. 算新内容。
+        let after = before;
+        if (hasContent) {
+          after = content;
+        } else {
+          const needle = typeof oldText === "string" ? oldText : "";
+          const first = before.indexOf(needle);
+          if (first < 0) {
+            return { error: "NOT_FOUND", userText: "文件里没有这段原文，可能已经被改过了，先读一遍再改。" };
+          }
+          if (before.indexOf(needle, first + needle.length) >= 0) {
+            return { error: "AMBIGUOUS", userText: "这段原文在文件里出现了不止一次，请给更长的上下文。" };
+          }
+          after = before.slice(0, first) + replacement + before.slice(first + needle.length);
+        }
+
+        // 6. 内容一样：不发帧、不落步骤、不写盘。
+        if (after === before) {
+          return { ok: true, path, unchanged: true, userText: "内容和现在一样，不需要改。" };
+        }
+
+        stepCount += 1;
+        const stepId = `s-${crypto.randomBytes(5).toString("hex")}`;
+        const index = stepCount;
+        const diff = lineDiff(before, after);
+        const reason = existed ? "改文件需要用户确认" : "新建文件需要用户确认";
+        // 编辑不走 judge（judge 只吃命令字符串），语义与命令审阅保持一致。
+        const review = {
+          decision: "confirm",
+          reason,
+          hit: null,
+          risk: "caution",
+          effect: null,
+          confirmWhy: null,
+          reversible: true,
+          aligned: null,
+          justification: null,
+          tier: "edit",
+          guardOk: true,
+          reviewModel: null,
+        };
+        const whyText = typeof why === "string" ? why : "";
+        // 只有用户点过「剩下的都自动执行」才自动放行编辑；否则一律确认。
+        let auto = autoRest;
+        if (auto) {
+          review.decision = "auto";
+          review.reason = "用户已选择剩下的都自动执行";
+          review.tier = "edit-auto";
+        }
+
+        emit({
+          type: "agent.step",
+          requestId,
+          taskId,
+          stepId,
+          index,
+          kind: "edit",
+          status: auto ? "running" : "awaiting",
+          path,
+          why: whyText,
+          editPath: path,
+          diff,
+        });
+        recordStep({
+          stepId,
+          path,
+          editPath: path,
+          diff,
+          review,
+          decision: auto ? "auto" : "confirm",
+          status: auto ? "running" : "awaiting",
+          startedAt: Date.now(),
+        });
+
+        if (!auto) {
+          const answer = await awaitApproval({
+            stepId,
+            path,
+            why: whyText,
+            kind: "edit",
+            diff,
+            risk: review.risk,
+            effect: review.effect,
+            confirmWhy: review.confirmWhy,
+            reversible: review.reversible,
+            reviewModel: null,
+            reviewReason: review.reason,
+            reviewHit: null,
+            justification: null,
+          });
+          if (stopped || answer.aborted) {
+            emit({
+              type: "agent.step",
+              requestId,
+              taskId,
+              stepId,
+              index,
+              kind: "edit",
+              status: "skipped",
+              path,
+              why: whyText,
+              editPath: path,
+              diff,
+            });
+            recordStep({ stepId, editPath: path, diff, review, status: "skipped", endedAt: Date.now() });
+            return { denied: true, aborted: true, userText: "任务已停止，不要再改任何文件。" };
+          }
+          if (!answer.approved) {
+            const userText = answer.timeout
+              ? "等你确认超时了，这个改动没有写入。"
+              : "用户拒绝了这次修改，不要重复提交同一处改动。";
+            emit({
+              type: "agent.step",
+              requestId,
+              taskId,
+              stepId,
+              index,
+              kind: "edit",
+              status: "denied",
+              path,
+              why: whyText,
+              editPath: path,
+              diff,
+              userText,
+            });
+            recordStep({ stepId, editPath: path, diff, review, status: "denied", endedAt: Date.now() });
+            return { denied: true, userText };
+          }
+          if (answer.scope === "rest") autoRest = true;
+          emit({
+            type: "agent.step",
+            requestId,
+            taskId,
+            stepId,
+            index,
+            kind: "edit",
+            status: "running",
+            path,
+            why: whyText,
+            editPath: path,
+            diff,
+          });
+          recordStep({
+            stepId,
+            editPath: path,
+            diff,
+            review,
+            decision: "confirm",
+            status: "running",
+          });
+        }
+
+        // 7. 写盘（走到这里用户已经同意或全自动）。
+        try {
+          await writeFileFn(hostId, path, after);
+        } catch (error) {
+          const userText = (error && error.userText) || "文件没有写成功。";
+          emit({
+            type: "agent.step",
+            requestId,
+            taskId,
+            stepId,
+            index,
+            kind: "edit",
+            status: "failed",
+            path,
+            why: whyText,
+            editPath: path,
+            diff,
+            userText,
+          });
+          recordStep({
+            stepId,
+            editPath: path,
+            diff,
+            review,
+            decision: auto ? "auto" : "confirm",
+            status: "failed",
+            endedAt: Date.now(),
+          });
+          return { error: (error && error.code) || "WRITE_FAILED", userText };
+        }
+
+        emit({
+          type: "agent.step",
+          requestId,
+          taskId,
+          stepId,
+          index,
+          kind: "edit",
+          status: "done",
+          path,
+          why: whyText,
+          editPath: path,
+          diff,
+        });
+        recordStep({
+          stepId,
+          editPath: path,
+          diff,
+          review,
+          decision: auto ? "auto" : "confirm",
+          status: "done",
+          endedAt: Date.now(),
+        });
+        return { ok: true, path, created: !existed, added: diff.added, removed: diff.removed };
       },
     });
 
@@ -1034,7 +1358,7 @@ export function createAgentRunner(opts = {}) {
           const result = await injectedStream({
             model: providerFor(gatewayBaseUrl())(chosenModel),
             system,
-            tools: { run_command: runCommandTool },
+            tools: { run_command: runCommandTool, edit_file: editFileTool },
             stopWhen: stepCountIs(MAX_STEPS),
             abortSignal: controller.signal,
             messages,
@@ -1046,7 +1370,7 @@ export function createAgentRunner(opts = {}) {
           const stream = streamText({
             model: providerFor(gatewayBaseUrl())(chosenModel),
             system,
-            tools: { run_command: runCommandTool },
+            tools: { run_command: runCommandTool, edit_file: editFileTool },
             stopWhen: stepCountIs(MAX_STEPS),
             abortSignal: controller.signal,
             messages,

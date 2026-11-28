@@ -329,8 +329,7 @@ test("getSession 拒绝目录穿越 id", async () => {
   });
 });
 
-test("setStatus 记「已停止」（AC12）", async () => {
-  await withStore(async ({ store }) => {
+test("setStatus 记「已停止」（AC12）", async () => {  await withStore(async ({ store }) => {
     const session = await store.createSession({ terminalId: "t1" });
     assert.equal(session.status, "open");
     await store.setStatus(session.id, "stopped");
@@ -349,5 +348,145 @@ test("落盘文件里不出现 undefined / 函数等非 JSON 值", async () => {
     assert.equal(raw.includes("undefined"), false);
     const parsed = JSON.parse(raw);
     assert.equal(parsed.messages[0].reasoning, null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0.4.0 需求 8：改文件的步骤多三样字段（diff / editPath / review）。
+// ---------------------------------------------------------------------------
+
+test("upsertStep 能更新 diff / editPath / review（同一个 stepId 多次推送只留一条）", async () => {
+  await withStore(async ({ store }) => {
+    const session = await store.createSession({ terminalId: "t1" });
+    const diff = {
+      hunks: [
+        { op: "ctx", oldLine: 1, newLine: 1, text: "a" },
+        { op: "del", oldLine: 2, newLine: null, text: "b" },
+        { op: "add", oldLine: null, newLine: 2, text: "B" },
+      ],
+      added: 1,
+      removed: 1,
+      truncated: false,
+    };
+    const review = { decision: "confirm", reason: "改文件需要用户确认", risk: "caution", tier: "edit" };
+
+    await store.upsertStep(session.id, {
+      stepId: "e1",
+      editPath: "/home/deploy/notes.txt",
+      diff,
+      review,
+      decision: "confirm",
+      status: "awaiting",
+      startedAt: 1000,
+      round: 1,
+    });
+    // 第二次推送：只有状态变化，三样字段不动。
+    await store.upsertStep(session.id, { stepId: "e1", status: "done", endedAt: 2000, round: 1 });
+
+    const back = await store.getSession(session.id);
+    assert.equal(back.steps.length, 1, "同一个 stepId 只留一条");
+    const step = back.steps[0];
+    assert.equal(step.status, "done");
+    assert.equal(step.editPath, "/home/deploy/notes.txt");
+    assert.equal(step.diff.added, 1);
+    assert.equal(step.diff.removed, 1);
+    assert.deepEqual(
+      step.diff.hunks.map((item) => item.op),
+      ["ctx", "del", "add"],
+    );
+    assert.equal(step.review.decision, "confirm");
+    assert.equal(step.review.reason, "改文件需要用户确认");
+    assert.equal(step.review.tier, "edit");
+
+    // 再推一次带新 review：白名单内的字段要能覆盖。
+    await store.upsertStep(session.id, {
+      stepId: "e1",
+      editPath: "/home/deploy/notes.txt",
+      review: { decision: "auto", reason: "用户已选择剩下的都自动执行", tier: "edit-auto" },
+    });
+    const updated = await store.getSession(session.id);
+    assert.equal(updated.steps[0].review.decision, "auto");
+    assert.equal(updated.steps[0].review.tier, "edit-auto");
+  });
+});
+
+test("normalizeSession 读盘后 diff / editPath / review 仍在（写盘 → 读盘往返）", async () => {
+  await withStore(async ({ store, dir }) => {
+    const session = await store.createSession({ terminalId: "t1" });
+    const diff = {
+      hunks: [{ op: "add", oldLine: null, newLine: 1, text: "hello" }],
+      added: 1,
+      removed: 0,
+      truncated: false,
+    };
+    await store.upsertStep(session.id, {
+      stepId: "e2",
+      editPath: "/srv/app/config.yml",
+      diff,
+      review: { decision: "auto", reason: "用户已选择剩下的都自动执行", risk: "caution", tier: "edit-auto" },
+      decision: "auto",
+      status: "done",
+      startedAt: 1000,
+      endedAt: 1200,
+      round: 1,
+    });
+    await store.flush();
+
+    // 直接读文件确认真落盘了，再重新读一次（normalizeSession 跑一遍）。
+    const raw = JSON.parse(await readFile(path.join(dir, `${session.id}.json`), "utf8"));
+    assert.equal(raw.steps[0].editPath, "/srv/app/config.yml");
+    assert.equal(raw.steps[0].diff.added, 1);
+    assert.equal(raw.steps[0].review.decision, "auto");
+
+    const back = await store.getSession(session.id);
+    assert.equal(back.steps[0].editPath, "/srv/app/config.yml");
+    assert.equal(back.steps[0].diff.truncated, false);
+    assert.equal(back.steps[0].diff.hunks[0].text, "hello");
+    assert.equal(back.steps[0].review.reason, "用户已选择剩下的都自动执行");
+
+    // 旧会话文件（没有这三样）读回来是 null / ""，不报错。
+    const legacy = {
+      id: "s-legacy01",
+      title: "旧",
+      createdAt: 1,
+      updatedAt: 1,
+      terminalId: "t1",
+      terminalKind: "local",
+      shell: "bash",
+      messages: [],
+      steps: [{ stepId: "old1", command: "ls", decision: "auto", status: "done", startedAt: 1, endedAt: 2, round: 1 }],
+      status: "open",
+    };
+    await writeFile(path.join(dir, "s-legacy01.json"), JSON.stringify(legacy), "utf8");
+    const old = await store.getSession("s-legacy01");
+    assert.equal(old.steps[0].diff, null);
+    assert.equal(old.steps[0].editPath, "");
+    assert.equal(old.steps[0].review, null);
+  });
+});
+
+test("upsertStep 的体积护栏：diff 超过 64 KB 只留前 200 条并置 truncated", async () => {
+  await withStore(async ({ store }) => {
+    const session = await store.createSession({ terminalId: "t1" });
+    const hunks = Array.from({ length: 600 }, (_v, index) => ({
+      op: "add",
+      oldLine: null,
+      newLine: index + 1,
+      text: `${index}-${"x".repeat(150)}`,
+    }));
+    await store.upsertStep(session.id, {
+      stepId: "big1",
+      editPath: "/tmp/big.txt",
+      diff: { hunks, added: 600, removed: 0, truncated: false },
+      decision: "auto",
+      status: "done",
+      round: 1,
+    });
+    const back = await store.getSession(session.id);
+    const stored = back.steps[0].diff;
+    assert.ok(JSON.stringify(stored).length <= 64 * 1024, "落盘的 diff 不能超过 64 KB");
+    assert.equal(stored.hunks.length, 200);
+    assert.equal(stored.truncated, true);
+    assert.equal(stored.added, 600, "统计数字保持原值");
   });
 });
