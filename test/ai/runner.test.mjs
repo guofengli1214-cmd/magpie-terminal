@@ -161,9 +161,9 @@ test("truncateOutput：超长时头部 1000 + 尾部 3000 + 省略标记", () =>
 test("常量与协议一致", () => {
   assert.equal(DEFAULT_QUIET_MS, 1000);
   assert.equal(DEFAULT_MIN_WAIT_MS, 300);
-  assert.equal(DEFAULT_TIMEOUT_MS, 90000);
+  assert.equal(DEFAULT_TIMEOUT_MS, 600000);
   assert.equal(OUTPUT_MAX_CHARS, 4000);
-  assert.equal(USER_TEXT_TIMEOUT, "命令超过 90 秒还没结束，已放弃等待。");
+  assert.equal(USER_TEXT_TIMEOUT, "命令超过 10 分钟还没结束，已放弃等待。");
 });
 
 test("buildPayload 逐字等于协议 §4.1-bash 的包装串（TASK-FIX17-A 去掉前导空行）", () => {
@@ -817,6 +817,52 @@ test("修复1：输出中途停 1 秒以上（每秒一行）不会被静默切�
   assert.equal(result.exitCode, 0);
   assert.ok(result.output.includes("line1"), result.output);
   assert.ok(result.output.includes("line2"), `1.2s 空窗后不能切断，实际输出：${JSON.stringify(result.output)}`);
+});
+
+test("0.4.0-F1：显式 timeoutMs 时静默上限放宽到 min(timeoutMs/4, 120000)", async () => {
+  // A）钉住 maxQuietMs=300：天花板 300ms，快速判 EXEC_QUIET（不传 timeoutMs 的旧行为不变）。
+  const pinned = makeRunner({ quietMs: 100, minWaitMs: 20, timeoutMs: 20000, maxQuietMs: 300 });
+  autoProbe(pinned.registry);
+  autoCommand(pinned.registry, "silent");
+  const aStart = Date.now();
+  const a = await pinned.runner.run({ sessionId: "s1", command: "build" });
+  const aElapsed = Date.now() - aStart;
+  assert.equal(a.code, "EXEC_QUIET");
+  assert.ok(aElapsed < 1500, `钉住天花板 300ms 后应很快收尾，实际 ${aElapsed}ms`);
+
+  // B）不传 maxQuietMs，但显式传 timeoutMs=20000 → 天花板 min(20000/4, 120000) = 5000ms。
+  //    旧逻辑这里的天花板是 quietMs × 16 = 1600ms，约 1.6s 就判 EXEC_QUIET，
+  //    所以「等到 2000ms 仍在跑」这条断言在旧逻辑下必定 FAIL（已实测验证）。
+  const relaxed = makeRunner({ quietMs: 100, minWaitMs: 20, timeoutMs: 20000 });
+  autoProbe(relaxed.registry);
+  autoCommand(relaxed.registry, "silent");
+  let nonce = null;
+  const captureNonce = ({ data }) => {
+    const m = /__MT_S_([0-9a-f]+)__/.exec(data);
+    if (m && !nonce) nonce = m[1];
+  };
+  relaxed.registry.on("write", captureNonce);
+  try {
+    let settled = null;
+    const bStart = Date.now();
+    const pendingRun = relaxed.runner.run({ sessionId: "s1", command: "npm run build", timeoutMs: 20000 }).then((r) => {
+      settled = { code: r.code, exitCode: r.exitCode, elapsed: Date.now() - bStart };
+      return r;
+    });
+    await sleep(2000);
+    assert.equal(
+      settled,
+      null,
+      `显式 timeoutMs=20000 时不得在 1600ms（旧天花板）就判死，实际 ${settled && settled.code} @${settled && settled.elapsed}ms`,
+    );
+    // 收尾：让命令「自己结束」（这条测的是静默天花板，不是 5s 封顶 / 总超时）。
+    assert.ok(nonce, "应该已经拿到本次命令的 startMark");
+    relaxed.registry.emitOutput("s1", `\r\n__MT_E_${nonce}__0\r\n`);
+    const b = await pendingRun;
+    assert.equal(b.exitCode, 0);
+  } finally {
+    relaxed.registry.off("write", captureNonce);
+  }
 });
 
 test("修复1：总超时不随静默阈值放宽（挂住的命令仍按 timeoutMs 返回 EXEC_TIMEOUT）", async () => {

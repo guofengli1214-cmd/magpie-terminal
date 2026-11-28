@@ -224,7 +224,9 @@ export function buildPowerShellPayload(command, startMark, endMark) {
 
 - 收到 `endMark<数字>` → 拿 exitCode
 - 静默 ≥ `quietMs`（默认 1000ms）**且** 已过 `minWaitMs`（默认 300ms）→ exitCode 为 `null`，附 `userText: "命令没有按预期结束，可能进入了交互模式（比如等待输入）。"`，同时发 `agent.stop` 语义给模型让它别等了
-- 超过 `timeoutMs`（默认 90000ms）→ 同上，`userText: "命令超过 90 秒还没结束，已放弃等待。"`
+- 超过 `timeoutMs`（默认 600000ms）→ 同上，`userText: "命令超过 10 分钟还没结束，已放弃等待。"`
+
+模型可通过 `run_command` 的可选参数 `timeoutMs`（上限 1800000）为单条命令申请更长总超时；显式传 `timeoutMs` 时静默上限放宽到 `min(timeoutMs/4, 120000)`（默认仍是 `quietMs × 16 = 16000ms`，不随总超时放宽）。
 
 ### 4.4 能力探测（每个会话一次，缓存在 Map 里，按 sessionId）
 
@@ -446,7 +448,7 @@ const result = await generateText({
   model: provider(modelId),
   system,
   tools: { run_command },
-  stopWhen: stepCountIs(8),
+  stopWhen: stepCountIs(200),   // 步数护栏 200（安全上限，不是正常上限）
   abortSignal: controller.signal,
   messages: [{ role: "user", content: userMessage }],
 });
@@ -460,8 +462,11 @@ run_command: tool({
   inputSchema: z.object({
     command: z.string().describe("完整的一行命令"),
     why: z.string().describe("用大白话说明为什么要跑这条，给完全不懂命令行的用户看"),
+    // 可选：这条命令预计要跑很久时填，最多 30 分钟（普通命令不要填）。
+    timeoutMs: z.number().int().min(1000).max(1800000).optional()
+      .describe("这条命令预计要跑很久时才填，单位毫秒，最多 30 分钟；普通命令不要填"),
   }),
-  execute: async ({ command, why }, { toolCallId }) => {
+  execute: async ({ command, why, timeoutMs }, { toolCallId }) => {
     // 1. judge() 分级
     // 2. auto → 直接 runner.run()
     // 3. confirm → 发 agent.approval 帧，await 一个 Promise（approvalId 注册表）
@@ -485,7 +490,7 @@ function buildAgentSystemPrompt(config) {
     "## 硬性规则",
     "1. 你不是在建议命令，你是在替用户干活。需要看什么就自己调用 run_command 去看。",
     "2. 用户可能完全不懂命令行，所以：不要让他自己敲命令来帮你确认；不要在回答里堆命令；最后必须用大白话讲清楚「发生了什么、现在是什么情况、你要不要做什么」。",
-    "3. 一条命令拿不到全部信息就多跑几条，最多 8 步。每一步都要有明确目的，不要重复已跑过的命令。",
+    "3. 一条命令拿不到全部信息就继续跑，直到把用户要的结果做完为止。每一步都要有明确目的，不要重复已跑过的命令。",
     "4. 命令失败（exitCode 非 0）先读错误再决定下一步，不要原样重试。",
     "5. 你自己不执行任何命令，应用会按安全策略自动执行或弹确认卡。所以照常给出用户要的命令，包括 rm / mv 这类删除移动；不要因为「它是破坏性操作」就拒绝给命令。",
     "6. 唯一绝对不给的是 sudo / su 这类提权命令。",
@@ -517,7 +522,7 @@ export function resolveApproval({ approvalId, approved, scope }) {
 }
 ```
 
-- 超时 `APPROVAL_TIMEOUT_MS = 120000` → resolve `{ approved: false, timeout: true }`
+- 超时 `APPROVAL_TIMEOUT_MS = 600000` → resolve `{ approved: false, timeout: true }`
 - WS 断开 / 任务被 stop → 全部 resolve `{ approved: false, aborted: true }`
 - `scope === "rest"` → 记到该 taskId 的 `autoRest = true`，后续 confirm 级命令直接跑（**硬禁止仍然 confirm**）
 

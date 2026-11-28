@@ -24,7 +24,7 @@ export const OUTPUT_MAX_CHARS = OUTPUT_HEAD_CHARS + OUTPUT_TAIL_CHARS;
 /** 结束判定默认值（PROTOCOL §4.3）。 */
 export const DEFAULT_QUIET_MS = 1000;
 export const DEFAULT_MIN_WAIT_MS = 300;
-export const DEFAULT_TIMEOUT_MS = 90000;
+export const DEFAULT_TIMEOUT_MS = 600000;
 
 /**
  * 静默阈值的放缩倍数（TASK-V3-D-FIX1 修复 1）。
@@ -34,7 +34,7 @@ export const DEFAULT_TIMEOUT_MS = 90000;
  *   - 命令启动后要第一条输出很慢（`node --test`、`npm install`、编译、`sleep 2; echo`），
  *     1 秒静默会把它们误判成「进入了交互模式」，直接切断输出、exitCode=null。
  *   - 输出中途停顿 1 秒也很常见（测试框架/包管理器的进度打印都有 1–2 秒空窗）。
- * 总超时（DEFAULT_TIMEOUT_MS = 90 秒）不放宽，它是兜底。
+ * 总超时（DEFAULT_TIMEOUT_MS = 10 分钟）不放宽，它是兜底。
  */
 export const DEFAULT_QUIET_FACTOR = 3;
 
@@ -52,7 +52,7 @@ export const DEFAULT_QUIET_FACTOR = 3;
  * 两种情形都按 3000ms 判死，就是核验报告里的 M1；只靠一个平坦的 3000ms 修不好。
  *
  * 卡住 / 等输入的命令仍然会很快给结论（默认配置下：3s → 6s → 12s → 16s 封顶），
- * 且总超时 90 秒是硬兜底——上限比总超时小一个量级，不会被静默放宽掩盖。
+ * 且总超时 10 分钟是硬兜底——静默上限远小于总超时，不会被静默放宽掩盖。
  */
 export const DEFAULT_QUIET_MAX_FACTOR = 16;
 
@@ -71,7 +71,7 @@ export const DEFAULT_TAIL_GRACE_MS = 120;
 /** 静默超时 / 总超时的中文说明（逐字来自 PROTOCOL §4.3）。 */
 export const USER_TEXT_QUIET =
   "命令没有按预期结束，可能进入了交互模式（比如等待输入）。";
-export const USER_TEXT_TIMEOUT = "命令超过 90 秒还没结束，已放弃等待。";
+export const USER_TEXT_TIMEOUT = "命令超过 10 分钟还没结束，已放弃等待。";
 export const USER_TEXT_UNSUPPORTED =
   "这个终端不支持自动执行（可能是 Windows 的 cmd.exe），我把命令列给你，你复制到终端里运行。";
 
@@ -380,11 +380,12 @@ function escapeRegExp(value) {
  * @param {(entry:object)=>void} [opts.log]
  * @param {number} [opts.quietMs] 基础静默阈值（实际阈值 = quietMs * quietFactor）
  * @param {number} [opts.minWaitMs]
- * @param {number} [opts.timeoutMs] 总超时（兜底，不随静默阈值放宽）
+ * @param {number} [opts.timeoutMs] 总超时（兜底，不随静默阈值放宽；默认 10 分钟）
  * @param {number} [opts.quietFactor] 静默阈值倍数，默认 DEFAULT_QUIET_FACTOR
  *        （环境变量 MAGPIE_TERMINAL_QUIET_FACTOR 可覆盖，仅用于本机实测/排障）
  * @param {number} [opts.maxQuietMs] 静默阈值的上限（宽限后的天花板），
- *        默认 quietMs × DEFAULT_QUIET_MAX_FACTOR（即 1000 × 16 = 16000ms）
+ *        默认 quietMs × DEFAULT_QUIET_MAX_FACTOR（即 1000 × 16 = 16000ms）；
+ *        `run()` 显式传 timeoutMs 时改用 min(timeoutMs / 4, 120000)（TASK-0.4.0-F1）
  * @param {number} [opts.tailGraceMs] 看到结束标记后再等多久才 resolve（默认 120ms），
  *        用于「输出里的伪造 endMark 先到、真实结束标记后到」的情形
  */
@@ -561,13 +562,20 @@ export function createCommandRunner(opts = {}) {
 
     // 静默阈值：基础值 × 倍数（默认 1000 × 3 = 3000ms）作为**第一次**判定点；
     // 到点但没结束标记就逐次 ×2 宽限，直到 quietCap（默认 1000 × 16 = 16000ms）。
-    // 总超时（默认 90 秒）不随静默阈值放宽，始终是最后的硬兜底。
+    // 总超时（默认 10 分钟）不随静默阈值放宽，始终是最后的硬兜底。
+    //
+    // TASK-0.4.0-F1：调用方显式声明「这条要跑很久」（Number.isFinite(timeoutMs)）时，
+    // 静默天花板放宽到 min(timeoutMs / 4, 120000)——最多 2 分钟静默，仍远小于总超时。
+    // 为什么需要：16 秒静默会把真实的长构建 / 长测试误杀（编译、npm install 的空窗常超 16 秒）。
+    // 不传 timeoutMs 时行为与之前完全一致：构造参数的 maxQuietMs 覆盖优先。
     const baseQuiet = (Number.isFinite(quietMs) ? quietMs : defaultQuietMs) * quietFactor;
     const quiet = baseQuiet;
-    const quietCap =
-      defaultMaxQuietMs !== null
-        ? Math.max(baseQuiet, defaultMaxQuietMs)
-        : Math.max(baseQuiet, (Number.isFinite(quietMs) ? quietMs : defaultQuietMs) * DEFAULT_QUIET_MAX_FACTOR);
+    const declaredLong = Number.isFinite(timeoutMs);
+    const quietCap = declaredLong
+      ? Math.max(baseQuiet, Math.min(Math.floor(timeoutMs / 4), 120000))
+      : (defaultMaxQuietMs !== null
+          ? Math.max(baseQuiet, defaultMaxQuietMs)
+          : Math.max(baseQuiet, (Number.isFinite(quietMs) ? quietMs : defaultQuietMs) * DEFAULT_QUIET_MAX_FACTOR));
     const limit = Number.isFinite(timeoutMs) ? timeoutMs : defaultTimeoutMs;
     const minWait = Number.isFinite(minWaitMs) ? minWaitMs : defaultMinWaitMs;
 
@@ -652,7 +660,7 @@ export function createCommandRunner(opts = {}) {
       // 就升一档（×2）直到 quietCap（默认 16000ms），到天花板才真的判 EXEC_QUIET。
       // 这样既不切断慢启动命令（`sleep 5; echo late` 第一条输出在 5s），也不切断
       // 长空窗命令（真 PTY 实测 `node --test` 的输出间隔最长 9031ms），
-      // 而真正卡住 / 等输入的命令按默认配置 16 秒内给结论，总超时 90 秒仍是硬兜底。
+      // 而真正卡住 / 等输入的命令按默认配置 16 秒内给结论，总超时 10 分钟仍是硬兜底。
       let quietThreshold = quiet;
       // 看到结束标记后的小宽限（修复 3）：让真实结束标记有机会追上伪造的那一条。
       let tailTimer = null;

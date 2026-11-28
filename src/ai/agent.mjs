@@ -36,10 +36,10 @@ import { buildContext } from "./context.mjs";
 import { OUTPUT_MAX_CHARS } from "./runner.mjs";
 
 /** 审批等待上限（PROTOCOL §6.3）。 */
-export const APPROVAL_TIMEOUT_MS = 120000;
+export const APPROVAL_TIMEOUT_MS = 600000;
 
-/** 最多几步（PROTOCOL §6）。 */
-export const MAX_STEPS = 8;
+/** 步数护栏（PROTOCOL §6）：安全上限，不是正常上限。 */
+export const MAX_STEPS = 200;
 
 /** 历史里每条步骤摘要的输出上限（卡片 §5.2：单条 ≤ 800 字符）。 */
 export const HISTORY_STEP_OUTPUT_MAX = 800;
@@ -53,7 +53,7 @@ export const AGENT_HARD_RULES = [
   "## 硬性规则",
   "1. 你不是在建议命令，你是在替用户干活。需要看什么就自己调用 run_command 去看。",
   "2. 用户可能完全不懂命令行，所以：不要让他自己敲命令来帮你确认；不要在回答里堆命令；最后必须用大白话讲清楚「发生了什么、现在是什么情况、你要不要做什么」。",
-  "3. 一条命令拿不到全部信息就多跑几条，最多 8 步。每一步都要有明确目的，不要重复已跑过的命令。",
+  "3. 一条命令拿不到全部信息就继续跑，直到把用户要的结果做完为止。每一步都要有明确目的，不要重复已跑过的命令。",
   "4. 命令失败（exitCode 非 0）先读错误再决定下一步，不要原样重试。",
   "5. 你自己不执行任何命令，应用会按安全策略自动执行或弹确认卡。所以照常给出用户要的命令，包括 rm / mv 这类删除移动；不要因为「它是破坏性操作」就拒绝给命令。",
   "6. 唯一绝对不给的是 sudo / su 这类提权命令。",
@@ -523,8 +523,15 @@ export function createAgentRunner(opts = {}) {
       inputSchema: z.object({
         command: z.string().describe("完整的一行命令"),
         why: z.string().describe("用大白话说明为什么要跑这条，给完全不懂命令行的用户看"),
+        timeoutMs: z
+          .number()
+          .int()
+          .min(1000)
+          .max(1800000)
+          .optional()
+          .describe("这条命令预计要跑很久时才填，单位毫秒，最多 30 分钟；普通命令不要填"),
       }),
-      execute: async ({ command, why }, { toolCallId }) => {
+      execute: async ({ command, why, timeoutMs }, { toolCallId }) => {
         if (stopped || controller.signal.aborted) {
           return { denied: true, aborted: true, userText: "任务已停止，不要再执行任何命令。" };
         }
@@ -648,7 +655,11 @@ export function createAgentRunner(opts = {}) {
         // 2. 执行
         let runResult;
         try {
-          runResult = await runner.run({ sessionId: targetSessionId, command });
+          runResult = await runner.run({
+            sessionId: targetSessionId,
+            command,
+            ...(Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+          });
         } catch {
           runResult = {
             ok: false,

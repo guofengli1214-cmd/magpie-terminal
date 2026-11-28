@@ -168,6 +168,25 @@ test("AC10：run_command 的返回带 exitCode / output / truncated（模型看�
   assert.equal(captured.truncated, false);
 });
 
+test("run_command 把 timeoutMs 透传给它的命令；不传时不下发该字段", async () => {
+  const runner = fakeRunner();
+  const fn = async (args) => {
+    await args.tools.run_command.execute(
+      { command: "ls", why: "测试", timeoutMs: 120000 },
+      { toolCallId: "call_t_1" },
+    );
+    await args.tools.run_command.execute({ command: "ls", why: "测试" }, { toolCallId: "call_t_2" });
+    return { text: "好了。" };
+  };
+  const send = makeSend();
+  const agent = createAgentRunner({ log: () => {}, runner, generateText: fn, judgeFn: autoJudge });
+  agent.start({ requestId: "r1", question: "q", sessionId: "s1", socket: SOCKET, send, config: {} });
+  await sleep(80);
+  assert.equal(runner.calls.length, 2, `应该跑了两条，实际 ${runner.calls.length}`);
+  assert.equal(runner.calls[0].timeoutMs, 120000, "显式 timeoutMs 必须透传给 runner");
+  assert.equal("timeoutMs" in runner.calls[1], false, "没传 timeoutMs 时不得凭空下发该字段");
+});
+
 test("失败的命令也回喂模型（exitCode 非 0 → step status failed）", async () => {
   const { agent, send } = makeAgent({
     plan: [{ command: "cat nope", why: "读文件" }],
@@ -455,9 +474,9 @@ test("resolveApproval 对未知 approvalId 返回 false", () => {
   assert.equal(agent.resolveApproval({ approvalId: "nope", approved: true }), false);
 });
 
-test("常量：最多 8 步、审批超时 120s", () => {
-  assert.equal(MAX_STEPS, 8);
-  assert.equal(APPROVAL_TIMEOUT_MS, 120000);
+test("常量：步数护栏 200、审批超时 600s", () => {
+  assert.equal(MAX_STEPS, 200);
+  assert.equal(APPROVAL_TIMEOUT_MS, 600000);
 });
 
 // ------------------------------------------------------------------ 提示词
@@ -470,7 +489,7 @@ test("系统提示词 = 基础提示词 + 硬性规则（PROTOCOL §6.2）", () 
   for (const needle of [
     "你不是在建议命令，你是在替用户干活",
     "最后必须用大白话讲清楚",
-    "最多 8 步",
+    "直到把用户要的结果做完为止",
     "不要原样重试",
     "包括 rm / mv 这类删除移动",
     "唯一绝对不给的是 sudo / su",
