@@ -1548,9 +1548,14 @@ function init() {
     }
   });
 
-  // TASK-FIX17-L2 R6：终端底部居中的悬浮球。
+  // TASK-FIX17-L2 R6：终端区右下角的悬浮球（0.4.0 起由 fixed 改 absolute，挂在 .main 内）。
   // 与抽屉共用 askAgent（发送）/ stopAgent（停止）两条链路，只是不带 openDrawer。
+  // mount 显式指定 `[data-role="main"]`：球的位置全靠 CSS（absolute + right/bottom）算，
+  // 挂在 .main 里才能「贴终端右下角、随文件面板上移、不越出终端区」。
+  // mainHost 缺失时回落 terminalHost / body（createCommandOrb 自己也能兜 body），
+  // 只警告不抛错，否则一个被改坏的骨架会连带整页白屏。
   commandOrb = createCommandOrb({
+    mount: mainHost || terminalHost || document.body,
     onAsk: (payload, opts) => askAgent(payload, opts),
     onStop: () => stopAgent(),
     // 模型跟抽屉当前选中的一致（用户没选就是 null，交给服务端默认）。

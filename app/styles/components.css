@@ -4335,13 +4335,19 @@ button[disabled] {
 /* =====================================================================
  * 终端悬浮球（TASK-FIX17-L2，用户问题清单第 2 条）
  *
- * 一条铁律：**只允许追加**，不许改上面任何一行。本段的选择器全部以
- * `.command-orb` / `.orb-` 开头，不会命中既有元素。
+ * 一条铁律：**只允许追加**，不许改上面任何一行。本段的选择器以
+ * `.command-orb` / `.orb-` 开头（只有两条定位/隐藏规则例外：
+ * `html[data-files-open="true"]`、`[data-role="app"][data-ai-open="true"]`、
+ * `[data-role="main"]:has(...)`，它们只以「后代 .command-orb」结尾，不命中其它元素）。
  *
- * 几何（PRD R2）：
- *   position: fixed + left:50% + translateX(-50%) → 水平居中，且**不参与任何流式布局**
- *   bottom: calc(状态栏高度 + 18px) → 落在状态栏之上，不遮状态栏文字
- *   收起 38×38 圆球；展开 360×40 胶囊；过渡 160ms ease 只动 width/opacity/transform
+ * 几何（0.4.0 起）：
+ *   挂在 `[data-role="main"]` 内、position:absolute + right:16px + bottom:16px
+ *   → 贴**终端区**右下角；`.main` 本身就是定位上下文（position:relative），
+ *     且它是 `overflow:clip`，所以球既不会越出终端区、也永远撑不出滚动条。
+ *   文件面板展开时整体上移 `var(--file-panel-h)`（由 file-panel.js 写在 :root）。
+ *   抽屉展开 / 终端空态时整球隐藏（opacity + visibility + pointer-events 三件套）。
+ *   收起 38×38 圆球；展开 360×40 胶囊；右对齐 → 展开自然向左长，不产生横向滚动。
+ *   过渡 160ms ease 只动 width/opacity（visibility 的延迟见下面的规则）。
  *
  * 三条用户原话（PRD R3）在 CSS 里的落点：
  *   1. 鼠标移上去必定展开 —— 展开只由 [data-state] 决定，与有没有内容无关；
@@ -4354,32 +4360,56 @@ button[disabled] {
  * ===================================================================== */
 
 .command-orb {
-  position: fixed;
-  /* 水平居中于**终端区**，不是视口：左侧 rail 固定占 --term-rail-width（48px），
-     `.main`（终端所在格）从 rail 右边开始，所以终端区中心 = 视口中心 + rail/2。
-     只写 left:50% 会偏左 24px（AC1 的 ≤2px 立刻不过），这里把 rail 那一半补上。
-     TASK-FIX17-F2（F-12）：终端右侧又常驻让出了 --term-handle-width（24px），
-     `[data-role="terminal-host"] .terminal-pane` 缩窄后终端区中心再左移一半，
-     所以还要减去把手宽的一半，否则整个浮球比终端实际中心偏右 12px。
-     用 fixed 而不是 absolute：fixed 不参与任何文档流，绝不可能撑出滚动区。 */
-  left: calc(50% + (var(--term-rail-width) - var(--term-handle-width)) / 2);
-  /* 状态栏 26px + 18px 间距：球底边离状态栏还有 18px，展开成 40px 高的胶囊时也不压字。 */
-  bottom: calc(var(--term-statusbar-height) + 18px);
-  transform: translateX(-50%);
-  z-index: 30; /* 状态栏之上、AI 抽屉（30+）/设置（40）之下 */
+  /* 0.4.0：挂进 `[data-role="main"]`（见 app.js 的 mount:），用 absolute 贴终端右下角。
+     `.main` 是 position:relative 的定位上下文，所以 right/bottom 都相对**终端区**算，
+     不再需要「视口中心 + rail/2 - 把手/2」那条折算公式，也不会像 fixed 那样
+     越过状态栏跑到窗口边缘。absolute 参与的是 `.main` 的包含块、不参与文档流，
+     而 `.main` 是 overflow:clip（见 layout.css），永远撑不出横向/纵向滚动条。 */
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 30; /* 终端之上、AI 抽屉（30+）/设置（40）之下 */
   box-sizing: border-box;
   width: 38px;
   height: 38px;
   display: block;
-  /* 只过渡这三样：宽度、不透明度、位移。绝不过渡 height，也不会引起布局位移。 */
-  transition: width 0.16s ease, opacity 0.16s ease, transform 0.16s ease;
+  /* 只过渡宽度 / 不透明度 / visibility。绝不过渡 height，也不会引起布局位移。
+     显示方向 visibility 用 0s（立刻可见），隐藏方向在上面的隐藏规则里改成
+     0.16s 延迟 —— 与 AI 抽屉同款手感：先淡出再摘掉可命中性。 */
+  transition: width 0.16s ease, opacity 0.16s ease, visibility 0s linear 0s;
+  visibility: visible;
   opacity: 0.72;
   /* 关掉纵向滚动：容器永远是 40px 高的定高块，内部不许把自己撑高。 */
   overflow: hidden;
 }
 
-/* 展开态：360×40 胶囊。宽度与高度一起变，但 height 参与的是 fixed 定位元素的
-   自身盒尺寸，不影响文档流（父级是 body，且 fixed 不占位）。 */
+/* 文件面板展开时整体上移让位：面板在 `.main` 内部、贴底部，球不能压在上面。
+   `--file-panel-h` 由 app/ui/file-panel.js 写在 `:root`（applyHeight），
+   兜底 224px = 面板默认高度；收起时回到上面的 16px。 */
+html[data-files-open="true"] .command-orb {
+  bottom: calc(var(--file-panel-h, 224px) + 16px);
+}
+
+/* 抽屉展开时整球隐藏：抽屉盖住终端区，球留在下面既看不到也点不到（还会抢焦点）。
+   `data-ai-open` 已由 app.js 的 applyAiOpen 维护在 `#root[data-role="app"]` 上。 */
+[data-role="app"][data-ai-open="true"] .command-orb {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: width 0.16s ease, opacity 0.16s ease, visibility 0s linear 0.16s;
+}
+
+/* 空态：terminal-host 高度为 0（见下面 :has 那段收折规则），球贴着「没有终端」的画面
+   没有意义。`:has` 不支持的环境退回可见——只是多一个球，不破版。 */
+[data-role="main"]:has(> .terminal-empty:not([hidden])) .command-orb {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: width 0.16s ease, opacity 0.16s ease, visibility 0s linear 0.16s;
+}
+
+/* 展开态：360×40 胶囊。右对齐，所以展开是**向左长**，不会把右侧挤出终端区。
+   宽度/高度只改绝对定位元素自身的盒尺寸，不影响文档流。 */
 .command-orb[data-state="open"],
 .command-orb[data-state="open-muted"] {
   width: 360px;
