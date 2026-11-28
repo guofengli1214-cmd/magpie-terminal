@@ -360,6 +360,9 @@ export default function createAgentStore() {
      */
     focusTerminal(terminalId, meta) {
       const tid = typeof terminalId === "string" ? terminalId : "";
+      // 0.4.0 需求 8：切终端要落到该终端**最新**的会话。
+      // 依赖 listSessions 的排序（服务端按 updatedAt 降序），所以第一条命中就是最新；
+      // 如果哪天服务端改了排序，这里要显式 sort 一次，别靠运气。
       const bound = list.find((item) => item.terminalId === tid);
       const key = bound ? bound.id : draftKey(tid);
       const overrides = {

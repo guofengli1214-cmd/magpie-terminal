@@ -363,3 +363,29 @@ test("onApproval：非字符串 / 空串的 reviewReason → null（前端回落
   assert.equal(item.reviewReason, null);
   assert.equal(item.reviewHit, null);
 });
+
+// ---------------------------------------------------------------- 0.4.0 需求 8
+
+test("0.4.0 需求8：同一终端有多条会话时，focusTerminal 落到最新那一条", () => {
+  const { store } = makeStore();
+  local(store, "pty-a");
+  // 服务端按 updatedAt 降序：s-new 在前
+  store.setSessionsList([
+    { id: "s-new", terminalId: "pty-a", terminalKind: "local", shell: "bash", title: "新的", messageCount: 2 },
+    { id: "s-old", terminalId: "pty-a", terminalKind: "local", shell: "bash", title: "旧的", messageCount: 9 },
+  ]);
+  // 先切到别的终端再切回来，确保走的是 focusTerminal 的选择逻辑
+  local(store, "pty-b");
+  store.focusTerminal("pty-a", { terminalKind: "local", shell: "bash" });
+  assert.equal(store.getSnapshot().currentSessionId, "s-new");
+});
+
+test("0.4.0 需求8：该终端没有已落会话时给草稿（下一条消息才建会话）", () => {
+  const { store } = makeStore();
+  store.setSessionsList([
+    { id: "s-other", terminalId: "pty-b", terminalKind: "local", shell: "bash", title: "别人的", messageCount: 1 },
+  ]);
+  const key = store.focusTerminal("pty-a", { terminalKind: "local", shell: "bash" });
+  assert.equal(key, draftKey("pty-a"));
+  assert.equal(store.currentServerSessionId(), null);
+});

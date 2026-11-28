@@ -716,10 +716,41 @@ async function refreshAiSessions() {
   return payload.sessions || [];
 }
 
+/**
+ * 一条 AI 会话属于哪个终端（0.4.0 需求 8：会话不能跨终端）。
+ *
+ * 返回值三种：
+ *   - 终端还活着 → 返回终端 store 里的那个 session 对象；
+ *   - 会话记录的 terminalId 指向一个已经关掉的标签 → 返回 null；
+ *   - 会话没有 terminalId（老数据 / 服务端兜底建的）→ 返回 null。
+ *
+ * 为什么要回终端对象而不是 id：调用方要拿它跟 `store.getSnapshot().activeId` 比，
+ * 顺手还要用 `owner.id`，直接回对象能少一次查表（也避免查完就变）。
+ *
+ * @param {string} sessionId AI 会话 id
+ * @returns {object|null}
+ */
+function terminalOfAiSession(sessionId) {
+  if (!sessionId) return null;
+  const item = agentStore.getSnapshot().sessions.find((entry) => entry.id === sessionId);
+  const terminalId = item && typeof item.terminalId === "string" ? item.terminalId : "";
+  if (!terminalId) return null;
+  return store.getSession(terminalId);
+}
+
+/** 会话记录里有没有 terminalId（用来区分「终端已关」和「压根没绑定」）。 */
+function aiSessionTerminalId(sessionId) {
+  if (!sessionId) return "";
+  const item = agentStore.getSnapshot().sessions.find((entry) => entry.id === sessionId);
+  return item && typeof item.terminalId === "string" ? item.terminalId : "";
+}
+
 /** 切终端标签 → 抽屉切到该终端绑定的会话（卡片 §5.5）。 */
 function focusTerminalSession() {
   const meta = activeTerminalMeta();
   if (!meta) return;
+  // 切换终端标签 → 该终端最新会话；没有已落会话时 focusTerminal 会给草稿，
+  // 用户下一条消息才会真正建会话（0.4.0 需求 8 的「没有会话就创建新会话」）。
   agentStore.focusTerminal(meta.id, meta);
   // 已落的会话要把时间线拉回来（刷新后 / 切回标签）。
   const bound = agentStore.getSnapshot().sessions.find((item) => item.terminalId === meta.id);
@@ -828,6 +859,14 @@ function askAgent(payload, { openDrawer: shouldOpenDrawer = true } = {}) {
     ...(meta.hostId ? { hostId: meta.hostId, hostName: meta.hostName, hostAddr: meta.hostAddr } : {}),
   };
   const frame = { type: "agent.run", requestId, question, context };
+  // 0.4.0 需求 8：只许续**这个终端自己的**会话。
+  // 抽屉/悬浮球都可能停在别的终端的会话上（用户刚点了下拉还没切标签这种），
+  // 把别人的 sessionId 发出去＝串台，所以这里以 active.id 为准就地纠正。
+  const currentTerminalId = agentStore.getSnapshot().currentTerminalId || "";
+  if (agentStore.currentServerSessionId() && currentTerminalId !== active.id) {
+    logInternal(`会话与终端不匹配（会话属于 ${currentTerminalId || "未绑定"}，当前 ${active.id}），改按当前终端续会话`);
+    agentStore.focusTerminal(active.id, meta);
+  }
   // TASK-V4-H §5.2：续哪个 AI 会话（草稿不带：让服务端按终端兜底或新建）。
   const aiSessionId = agentStore.currentServerSessionId();
   if (aiSessionId) frame.sessionId = aiSessionId;
@@ -1423,9 +1462,29 @@ function init() {
       agentStore.newDraft(meta.id, meta);
       return true;
     },
-    /** 下拉里点一条会话 → 切过去并拉全文。 */
+    /**
+     * 下拉里点一条会话 → **先切到它所属的终端标签，再切会话**（0.4.0 需求 8）。
+     *
+     * 为什么顺序不能反：抽屉里显示的会话必须是「当前终端自己的」，用户接着提问
+     * 时 askAgent 取的是活动终端；如果只切 AI 会话不切终端，会话看着换了，
+     * 下一句仍然发给旧的终端，就是用户说的串台。
+     *
+     * 为什么顺序是「预置 lastFocusedTerminalId → setActive → selectSession」：
+     * `session-store.notify` 走的是 queueMicrotask，`app.js` 里那个订阅是**下一拍**才跑，
+     * 而它看到「活动标签变了」就会无条件调 focusTerminalSession()，把当前会话重置成
+     * 该终端最新那条 —— 用户在下列里点的那条就被悄悄改回去了。所以先把这个终端记到
+     * lastFocusedTerminalId，订阅里那个判断就不成立，不会覆盖；然后再切标签、最后切会话。
+     */
     onSelectSession: (sessionId) => {
       if (!sessionId) return false;
+      const owner = terminalOfAiSession(sessionId);
+      if (owner && store.getSnapshot().activeId !== owner.id) {
+        lastFocusedTerminalId = owner.id;
+        store.setActive(owner.id);
+      } else if (!owner && aiSessionTerminalId(sessionId).length > 0) {
+        // 终端已经关掉：内容还能看，但要如实说清楚为什么没有终端跟着切。
+        statusBar.setNotice("这条会话原来的终端已经关掉了，内容还能看，但没法在这个终端里继续动手。", "warn");
+      }
       agentStore.selectSession(sessionId);
       void restoreSessionIfNeeded(sessionId);
       return true;
