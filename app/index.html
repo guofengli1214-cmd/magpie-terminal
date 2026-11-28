@@ -69,6 +69,8 @@
       <!-- TASK-V4-G：文件面板（终端下方，横向图标网格，高度可拖）。
            结构由 app/ui/file-panel.js 填；这里只留挂载点。 -->
       <div data-role="file-panel-host"></div>
+      <!-- 0.4.0：抽屉收起时，AI 执行过程以气泡形式贴在终端右侧。由 app/ui/agent-bubbles.js 填充。 -->
+      <div data-role="agent-bubbles-host"></div>
       <!-- 收起与展开都只有这一个入口：0.4.0 起是终端右上角的 28×28 浮动图标
            （不再占右缘 24px 竖条、也不再让终端让位），展开时贴到抽屉左缘。
            图标与 rail 里那些一致：viewBox 24、fill:none、stroke:currentColor。 -->

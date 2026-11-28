@@ -15,7 +15,7 @@ import createRail from "./ui/rail.js";
 import createHostsPanel from "./ui/hosts-panel.js";
 import createFilePanel from "./ui/file-panel.js";
 import createCommandOrb from "./ui/command-orb.js";
-import createApprovalPopover from "./ui/approval-popover.js";
+import createAgentBubbles from "./ui/agent-bubbles.js";
 
 const root = document.querySelector('[data-role="app"]');
 const railHost = document.querySelector('[data-role="rail"]');
@@ -60,8 +60,8 @@ let wsClient = null;
 let hostsPanel = null;
 let filePanel = null;
 let commandOrb = null;
-// TASK-FIX17-L3：未开抽屉时的浮层确认卡（与抽屉读同一份 agentStore 快照）。
-let approvalPopover = null;
+// 0.4.0：未开抽屉时的气泡列（与抽屉读同一份 agentStore 快照）。
+let agentBubbles = null;
 // 远程会话建连中的 hostId → 等 session.created 时补上的元数据（用于建标签后同步面板）。
 let pendingRemoteHost = null;
 
@@ -320,10 +320,10 @@ function remoteAddrOf(frame) {
 
 function handleFrame(frame) {
   const handled = dispatchFrame(frame);
-  // R5：每个 `agent.*` 帧处理**末尾**刷新浮层确认卡。放在这里而不是每个 case
+  // 每个 `agent.*` 帧处理**末尾**刷新气泡列。放在这里而不是每个 case
   // 里，是为了让「以后新加一个 agent.* 分支忘了刷」这种漏没法再发生。
   if (frame && typeof frame.type === "string" && frame.type.startsWith("agent.")) {
-    refreshApprovalPopover();
+    refreshAgentBubbles();
   }
   return handled;
 }
@@ -755,7 +755,7 @@ function logInternal(text) {
 }
 
 /**
- * 浮层确认卡的**唯一**刷新点（TASK-FIX17-L3 R5）。
+ * 气泡列的**唯一**刷新点（0.4.0）。
  *
  * 调用时机：每个 `agent.*` 帧处理末尾（handleFrame）、onApprove 之后、
  * 抽屉开合（openDrawer / closeDrawer）、beginRun 之后、以及 agentStore 的订阅里。
@@ -766,9 +766,9 @@ function logInternal(text) {
  *
  * @returns {{visible: boolean, count: number}|null}
  */
-function refreshApprovalPopover() {
-  if (!approvalPopover) return null;
-  return approvalPopover.render(agentStore.getSnapshot());
+function refreshAgentBubbles() {
+  if (!agentBubbles) return null;
+  return agentBubbles.render(agentStore.getSnapshot());
 }
 
 function openDrawer({ focus = false } = {}) {
@@ -776,15 +776,15 @@ function openDrawer({ focus = false } = {}) {
   store.setAiUnread(false);
   applyAiOpen(true);
   if (focus && aiDrawer) aiDrawer.focusInput();
-  // 抽屉打开 → 浮层让位（抽屉里自己有卡片，两层同时出现等于问两次）。
-  refreshApprovalPopover();
+  // 抽屉打开 → 气泡列让位（抽屉里本来就有时间线与卡片，两层同时出现等于问两次）。
+  refreshAgentBubbles();
 }
 
 function closeDrawer() {
   store.setAiOpen(false);
   applyAiOpen(false);
-  // 抽屉关回去但仍有待确认 → 浮层重新出现（R5：隐藏不清状态）。
-  refreshApprovalPopover();
+  // 抽屉关回去但仍有待确认 → 气泡列重新出现（隐藏不清状态）。
+  refreshAgentBubbles();
 }
 
 function toggleAi() {
@@ -843,8 +843,8 @@ function askAgent(payload, { openDrawer: shouldOpenDrawer = true } = {}) {
   if (begun && begun.adopted === false) {
     logInternal(`上一个任务还在跑，本次 agent.run 等 agent.start 再接管（requestId=${requestId}）`);
   }
-  // beginRun 之后浮层要跟着走（新一轮接管 / 清旧待确认都由它反映）。
-  refreshApprovalPopover();
+  // beginRun 之后气泡列要跟着走（新一轮接管 / 清旧待确认都由它反映）。
+  refreshAgentBubbles();
   if (shouldOpenDrawer) openDrawer();
   return "sent";
 }
@@ -891,8 +891,8 @@ function stopAgent() {
   if (!snapshot.requestId) return;
   wsClient.send({ type: "agent.stop", requestId: snapshot.requestId });
   agentStore.markStopped();
-  // markStopped 会清掉待确认（包括浮层正在显示的那一条）→ 卡片要跟着消失。
-  refreshApprovalPopover();
+  // markStopped 会清掉待确认（包括气泡列里正在显示的那一条）→ 气泡要跟着消失。
+  refreshAgentBubbles();
 }
 
 /** #root[data-ai-open] / 把手 aria-expanded 的唯一同步点。
@@ -1467,11 +1467,11 @@ function init() {
     // 唯一差别是第三个参数 `{openDrawer}`（抽屉默认 true，球的默认行为一个字不改）。
     onAsk: (payload, opts) => askAgent(payload, opts),
     // 审批按钮 → agent.approve（scope 默认 once；requestId 必须取当前活动任务）。
-    // TASK-FIX17-L3 R5：主体搬到模块级 approveAgent()，浮层确认卡用的是同一份。
+    // 主体在模块级 approveAgent()，气泡列用的也是同一份。
     onApprove: (payload) => {
       const ok = approveAgent(payload);
-      // 浮层卡片可能正在显示这一条：审批完立刻重算（本地已 removeApproval）。
-      refreshApprovalPopover();
+      // 气泡列可能正在显示这一条：审批完立刻重算（本地已 removeApproval）。
+      refreshAgentBubbles();
       return ok;
     },
     onStop: () => stopAgent(),
@@ -1537,10 +1537,10 @@ function init() {
     store.setAgentStatus(snapshot.status);
     // TASK-FIX17-L2 R6：悬浮球的忙碌态与抽屉同源（同一个 snapshot，不另判）。
     if (commandOrb) commandOrb.setBusy(agentBusy(snapshot));
-    // TASK-FIX17-L3 R5：浮层确认卡也读同一份 snapshot（store 的 notify 已经拍平，
+    // 气泡列也读同一份 snapshot（store 的 notify 已经拍平，
     // 这里只是把「异步才走到」的那几条路径（markStopped / 切换会话 / 服务端推帧）
     // 一并覆盖，不改任何状态。
-    refreshApprovalPopover();
+    refreshAgentBubbles();
     // 切到一个还没还原过、也没本地内容的会话 → 拉服务端全文填时间线。
     const id = snapshot.currentSessionId;
     if (id && !restoredSessionIds.has(id) && (!snapshot.turns || snapshot.turns.length === 0)) {
@@ -1569,20 +1569,19 @@ function init() {
   });
   commandOrb.setBusy(agentBusy(agentStore.getSnapshot()));
 
-  // TASK-FIX17-L3：未开 AI 抽屉时的浮层确认卡。
-  // 与抽屉读同一份 agentStore 快照、走同一个 approveAgent（R5），自己不轮询、不自拼帧。
-  approvalPopover = createApprovalPopover({
-    mount: document.body,
+  // 0.4.0：抽屉收起时的气泡列（替代 0.3.0 的浮层确认卡）。
+  // 与抽屉读同一份 agentStore 快照、走同一个 approveAgent，自己不轮询、不自拼帧。
+  agentBubbles = createAgentBubbles({
+    mount: document.querySelector('[data-role="agent-bubbles-host"]') || mainHost || terminalHost || null,
     onApprove: (payload) => {
       const ok = approveAgent(payload);
-      refreshApprovalPopover();
+      refreshAgentBubbles();
       return ok;
     },
     onNotice: (text, tone) => statusBar && statusBar.setNotice(text, tone),
-    // R2：抽屉是否打开由 app.js 的 store 判，组件自己不猜 DOM 类名。
     isDrawerOpen: () => store.getSnapshot().aiOpen === true,
   });
-  refreshApprovalPopover();
+  refreshAgentBubbles();
 
   // V4-H：打开页面就拉一次会话列表（画下拉），并给首个标签绑上会话。
   void refreshAiSessions().then(() => focusTerminalSession());
@@ -1622,26 +1621,22 @@ function init() {
     if (root.getAttribute("data-ai-open") !== (open ? "true" : "false")) applyAiOpen(open);
   });
 
-  // TASK-FIX17-L3：交付前自查用（只读快照，只在 loopback 上挂）。
-  if (location.hostname === "127.0.0.1" || location.hostname === "localhost") {
-    Object.defineProperty(window, "__termDebugPopover", {
-      configurable: false,
-      enumerable: false,
-      writable: false,
-      value: () => {
-        const node = document.querySelector('[data-role="approval-popover"]');
-        if (!node) return null;
-        return {
-          hidden: node.hidden === true,
-          visible: node.getAttribute("data-visible") === "true",
-          command: (node.querySelector('[data-role="popover-command"]') || {}).textContent || "",
-          why: (node.querySelector('[data-role="popover-why"]') || {}).textContent || "",
-          effect: (node.querySelector('[data-role="popover-effect"]') || {}).textContent || "",
-          reason: (node.querySelector('[data-role="popover-reason"]') || {}).textContent || "",
-        };
+  // 探针钩子：让 CDP 能用构造好的 snapshot 直接画一遍气泡（不进真实模型）。
+  Object.defineProperty(window, "__termDebugBubbles", {
+    configurable: true,
+    value: {
+      render: (snapshot) => (agentBubbles ? agentBubbles.render(snapshot) : null),
+      measure: () => {
+        const root = document.querySelector('[data-role="agent-bubbles"]');
+        const main = document.querySelector('[data-role="main"]');
+        if (!root || !main) return null;
+        const r = root.getBoundingClientRect();
+        const m = main.getBoundingClientRect();
+        const cs = getComputedStyle(root);
+        return { visible: root.dataset.visible, width: r.width, mainWidth: m.width, right: r.right, bottom: r.bottom, mainBottom: m.bottom, display: cs.display };
       },
-    });
-  }
+    },
+  });
 
   // 健康行：只读，失败不阻塞终端。
   api.health().then((result) => {
