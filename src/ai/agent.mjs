@@ -250,7 +250,7 @@ export function createAgentRunner(opts = {}) {
         : null;
   const judgeFn = typeof opts.judgeFn === "function" ? opts.judgeFn : judge;
 
-  /** approvalId -> { resolve, timer, stepId, taskId } */
+  /** approvalId -> { resolve, timer, stepId, taskId, frame } */
   const pending = new Map();
 
   /**
@@ -282,6 +282,9 @@ export function createAgentRunner(opts = {}) {
 
   /** 每个 socket 一个当前任务：socket -> task */
   const bySocket = new Map();
+
+  /** AI 会话 id -> 正在跑的任务（0.4.0 需求 7：断线重连靠它找回任务） */
+  const byAiSession = new Map();
 
   async function decide({ command, config: conf, cwd, model, history, shell, session, signal }) {
     return judgeFn({
@@ -325,6 +328,24 @@ export function createAgentRunner(opts = {}) {
   /** 找到某个 socket 上的任务（用于 stop / approve 路由）。 */
   function taskForSocket(socket) {
     return bySocket.get(socket) || null;
+  }
+
+  /**
+   * 让一个新 socket 接管正在跑的任务（0.4.0 需求 7：断线重连）。
+   * @returns {{taskId: string, state: object}|null} 没有在跑的任务就返回 null
+   */
+  function attach({ aiSessionId, send: newSend, socket } = {}) {
+    const task = typeof aiSessionId === "string" ? byAiSession.get(aiSessionId) : null;
+    if (!task || task.settled) return null;
+    task.setSender(newSend);
+    if (socket) bySocket.set(socket, task);
+    return { taskId: task.taskId, state: task.state() };
+  }
+
+  /** 按 AI 会话 id 找正在跑的任务（ws.mjs 的孤儿回收要给在跑任务让路）。 */
+  function taskForSession(sessionId) {
+    const task = typeof sessionId === "string" ? byAiSession.get(sessionId) : null;
+    return task && !task.settled ? task : null;
   }
 
   /** 落盘失败不影响执行，只记一条日志。 */
@@ -448,10 +469,15 @@ export function createAgentRunner(opts = {}) {
     const startedAt = Date.now();
     /** 本任务发出的待审批（taskId 维度，stop 时全部 resolve）。 */
     const taskPending = new Set();
+    /** 最近 ≤1200 字的流式文本尾巴：重连后靠它让用户看到「还在跑」。 */
+    let streamedTail = "";
 
+    // 0.4.0 需求 7：出口可换。断线时 socket 没了，重连后由新 socket 接管（attach），
+    // 任务本身不因连接抖动而停止。
+    let emitTo = typeof send === "function" ? send : () => {};
     const emit = (frame) => {
       try {
-        send(aiSession ? { ...frame, sessionId: aiSession } : frame);
+        emitTo(aiSession ? { ...frame, sessionId: aiSession } : frame);
       } catch {
         // 连接已断，忽略。
       }
@@ -481,9 +507,9 @@ export function createAgentRunner(opts = {}) {
           resolve({ approved: false, timeout: true });
         }, APPROVAL_TIMEOUT_MS);
         if (timer && typeof timer.unref === "function") timer.unref();
-        pending.set(approvalId, { resolve, timer, stepId, taskId });
         taskPending.add(approvalId);
-        emit({
+        // 先把帧存进变量再 emit：重连后 state().pendingApprovals 靠它重建确认卡。
+        const approvalFrame = {
           type: "agent.approval",
           requestId,
           taskId,
@@ -506,7 +532,9 @@ export function createAgentRunner(opts = {}) {
           // TASK-FIX17-J R5：审阅给出的「一句话依据」（符合/不符合用户意图），
           // 卡片上直接显示，用户不用去猜 AI 为什么这么判。
           justification: typeof justification === "string" ? justification : null,
-        });
+        };
+        pending.set(approvalId, { resolve, timer, stepId, taskId, frame: approvalFrame });
+        emit(approvalFrame);
       });
     }
 
@@ -741,6 +769,29 @@ export function createAgentRunner(opts = {}) {
     const task = {
       taskId,
       settled: false,
+      /** 当前 AI 会话 id（异步赋值后可读）。 */
+      get sessionId() {
+        return aiSession;
+      },
+      /** 0.4.0 需求 7：换出口（重连后由新 socket 接管输出流）。 */
+      setSender(fn) {
+        if (typeof fn === "function") emitTo = fn;
+      },
+      /** 重连后的状态快照（前端靠它恢复视图）。 */
+      state() {
+        return {
+          type: "agent.state",
+          requestId,
+          taskId,
+          sessionId: aiSession || "",
+          status: taskPending.size > 0 ? "awaiting" : "running",
+          round,
+          steps: stepCount,
+          startedAt,
+          streaming: streamedTail,
+          pendingApprovals: [...taskPending].map((id) => pending.get(id)?.frame).filter(Boolean),
+        };
+      },
       stop({ reason } = {}) {
         if (settled) return;
         stopped = true;
@@ -758,10 +809,8 @@ export function createAgentRunner(opts = {}) {
           // 忽略。
         }
         if (!settled) {
-          finish({
-            text: reason === "disconnect" ? "连接断开了，任务已停止。" : "任务已停止。",
-            stopped: true,
-          });
+          // 0.4.0 需求 7：断线不再走 stop，只剩用户停止与服务关闭两种。
+          finish({ text: "任务已停止。", stopped: true });
         }
       },
     };
@@ -807,6 +856,7 @@ export function createAgentRunner(opts = {}) {
       task.settled = true;
       cleanupPending();
       if (socket && bySocket.get(socket) === task) bySocket.delete(socket);
+      if (aiSession && byAiSession.get(aiSession) === task) byAiSession.delete(aiSession);
       const finalText = typeof text === "string" ? text : "";
       // 会话保持 open；被停止的标「已停止」（AC12）。
       // **落盘先完成再发 done**：done 是「这一轮已经落盘」的信号，前端收到它就能
@@ -846,6 +896,7 @@ export function createAgentRunner(opts = {}) {
       task.settled = true;
       cleanupPending();
       if (socket && bySocket.get(socket) === task) bySocket.delete(socket);
+      if (aiSession && byAiSession.get(aiSession) === task) byAiSession.delete(aiSession);
       releaseBusy();
       emit({ type: "agent.error", requestId, taskId, code, userText });
       // 任务结束必须发且只发一次 done 或 error（PROTOCOL 6.8 第 6 点）。
@@ -870,6 +921,7 @@ export function createAgentRunner(opts = {}) {
       const resolved = await resolveSession({ aiSessionId, terminal });
       aiSession = resolved.id;
       round = resolved.round;
+      if (aiSession) byAiSession.set(aiSession, task);
       if (sessions && aiSession) sessions.markBusy(aiSession, true);
 
       if (!sessions || !aiSession) {
@@ -966,6 +1018,8 @@ export function createAgentRunner(opts = {}) {
               if (settled || stopped) break;
               if (typeof delta !== "string" || delta.length === 0) continue;
               streamed += delta;
+              // 0.4.0 需求 7：尾巴同步累积，重连后 state().streaming 直接回放。
+              streamedTail = (streamedTail + delta).slice(-1200);
               emit({ type: "agent.text", requestId, taskId, text: delta });
             }
           } catch {
@@ -1039,6 +1093,8 @@ export function createAgentRunner(opts = {}) {
     resolveApproval,
     stopAll,
     taskForSocket,
+    attach,
+    taskForSession,
     // 仅供测试
     pendingCount: () => pending.size,
     decide,

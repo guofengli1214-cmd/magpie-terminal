@@ -94,6 +94,8 @@ const InputFrame = z.union([
     type: z.literal("agent.stop"),
     requestId: z.string(),
   }),
+  // 0.4.0 需求 7：重连后由新 socket 接管正在跑的任务（出口换成新 socket）。
+  z.object({ type: z.literal("agent.attach"), aiSessionId: z.string().min(1).max(64) }),
 ]);
 
 function send(socket, frame) {
@@ -168,7 +170,11 @@ export function attachWebSocket(opts) {
     const name = hit.session.shell.name;
     return typeof name === "string" && name.length > 0 ? name : null;
   });
-  const agent = createAgentRunner({ log, runner, sessions: aiSessions });
+  const agent = (typeof opts.createAgent === "function" ? opts.createAgent : createAgentRunner)({
+    log,
+    runner,
+    sessions: aiSessions,
+  });
 
   // 每个 socket 一个串行队列（TASK-V4-F）：handleMessage 串行处理帧，保持到达顺序。
   const queues = new Map();
@@ -251,15 +257,15 @@ export function attachWebSocket(opts) {
     // 凭空多一个 shell，/api/health 的 sessions 也对不上。
     // 自动建首个标签是 UI 行为，归 app.js 的 onStatus(open) 分支。
     socket.on("close", () => {
+      // 0.4.0 需求 7：断线不杀任务。任务与 socket 解耦，重连后由 agent.attach 接管；
+      // 这里只把会话标成 orphaned（10 秒宽限），任务在跑的会话会被 pin 住（见 orphanOwnedBy）。
       clients.delete(socket);
-      const task = agent.taskForSocket(socket);
-      if (task) task.stop({ reason: "disconnect" });
       orphanOwnedBy(socket);
     });
     socket.on("error", () => {
+      // 0.4.0 需求 7：断线不杀任务。任务与 socket 解耦，重连后由 agent.attach 接管；
+      // 这里只把会话标成 orphaned（10 秒宽限），任务在跑的会话会被 pin 住（见 orphanOwnedBy）。
       clients.delete(socket);
-      const task = agent.taskForSocket(socket);
-      if (task) task.stop({ reason: "disconnect" });
       orphanOwnedBy(socket);
     });
 
@@ -283,29 +289,37 @@ export function attachWebSocket(opts) {
       record.socket = null;
       record.state = "orphaned";
       if (record.timer) clearTimeout(record.timer);
-      record.timer = setTimeout(() => {
-        const current = ownership.get(id);
-        if (!current) return;
-        current.timer = null;
-        // 宽限期内没人 attach → 正常关闭（kill + 坑 2 的约 1.07 秒延迟）。
-        if (current.state === "orphaned" && !current.socket) {
-          log({
-            level: "info",
-            code: "SESSION_ORPHAN_EXPIRED",
-            msg: "orphaned session reclaimed",
-            sessionId: id,
-          });
-          const registry = registryOf(id);
-          if (registry) registry.close(id);
-          forgetOwner(id);
-        }
-      }, ORPHAN_GRACE_MS);
+      record.timer = setTimeout(() => checkExpired(id), ORPHAN_GRACE_MS);
       log({
         level: "info",
         code: "SESSION_ORPHANED",
         msg: "session orphaned, waiting for attach",
         sessionId: id,
       });
+    }
+  }
+
+  /** 宽限到期：没人认领才回收；AI 任务还在这个终端里跑就不许回收 PTY。 */
+  function checkExpired(id) {
+    const current = ownership.get(id);
+    if (!current) return;
+    current.timer = null;
+    // 宽限期内没人 attach → 正常关闭（kill + 坑 2 的约 1.07 秒延迟）。
+    if (current.state === "orphaned" && !current.socket) {
+      // 0.4.0 需求 7：AI 任务还在这个终端里跑 → 不许回收 PTY，隔一个宽限期再看。
+      if (agent.taskForSession(id)) {
+        current.timer = setTimeout(() => checkExpired(id), ORPHAN_GRACE_MS);
+        return;
+      }
+      log({
+        level: "info",
+        code: "SESSION_ORPHAN_EXPIRED",
+        msg: "orphaned session reclaimed",
+        sessionId: id,
+      });
+      const registry = registryOf(id);
+      if (registry) registry.close(id);
+      forgetOwner(id);
     }
   }
 
@@ -420,6 +434,28 @@ export function attachWebSocket(opts) {
         const task = agent.taskForSocket(socket);
         if (task) task.stop({ reason: "user" });
         return;
+      }
+      case "agent.attach": {
+        const res = agent.attach({ aiSessionId: frame.aiSessionId, send: (out) => send(socket, out), socket });
+        if (!res) {
+          send(socket, {
+            type: "agent.error",
+            requestId: "",
+            taskId: "",
+            code: "TASK_NOT_FOUND",
+            userText: "这条会话没有正在跑的任务。",
+          });
+          break;
+        }
+        send(socket, res.state);
+        log({
+          level: "info",
+          code: "AGENT_TASK_ATTACHED",
+          msg: "agent task attached to new socket",
+          taskId: res.taskId,
+          aiSessionId: frame.aiSessionId,
+        });
+        break;
       }
       default:
         return;

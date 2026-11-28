@@ -70,6 +70,10 @@ export const KNOWN_FIELDS = Object.freeze([
 
 // 停止任务：只掐后续步骤，不杀已在跑的命令
 { type: "agent.stop", requestId: string }
+
+// 0.4.0 需求 7：断线重连后由新 socket 接管正在跑的任务。
+// 接管后该任务的输出流全部走新 socket；同一 socket 随后可以继续 agent.approve / agent.stop。
+{ type: "agent.attach", aiSessionId: string }   // 1–64 字符
 ```
 
 ### 3.2 服务端 → 客户端
@@ -121,6 +125,16 @@ export const KNOWN_FIELDS = Object.freeze([
 
 { type: "agent.error", requestId: string, taskId: string,
   code: string, userText: string }
+
+// 0.4.0 需求 7：agent.attach 的回帧（接管成功）/ 找不到在跑任务则回
+// agent.error{requestId:"", taskId:"", code:"TASK_NOT_FOUND"}。
+{ type: "agent.state", requestId: string, taskId: string, sessionId: string,
+  status: "running" | "awaiting",
+  round: number,
+  steps: number,                        // 已经跑了多少步
+  startedAt: number,                    // epoch ms
+  streaming: string,                    // 最近 ≤1200 字的流式文本尾巴（没有就是 ""）
+  pendingApprovals: Array<object> }     // 元素就是没被答复的 agent.approval 帧（原样）
 ```
 
 **字段缺失规则**：可选字段没有值就不要出现（不要写 `undefined`，JSON 会丢掉，但别写 `null` 占位，除非上面明确允许 `null`）。
@@ -523,7 +537,9 @@ export function resolveApproval({ approvalId, approved, scope }) {
 ```
 
 - 超时 `APPROVAL_TIMEOUT_MS = 600000` → resolve `{ approved: false, timeout: true }`
-- WS 断开 / 任务被 stop → 全部 resolve `{ approved: false, aborted: true }`
+- `agent.stop` / 服务器关闭 → 全部 resolve `{ approved: false, aborted: true }`
+- **WS 断开不再停止任务**（0.4.0 需求 7）：只有 `agent.stop` 与服务器关闭才 resolve；
+  断线期间挂起的审批继续倒计时，重连后由 `agent.state.pendingApprovals` 重建确认卡。
 - `scope === "rest"` → 记到该 taskId 的 `autoRest = true`，后续 confirm 级命令直接跑（**硬禁止仍然 confirm**）
 
 ### 6.4 停止
@@ -531,6 +547,10 @@ export function resolveApproval({ approvalId, approved, scope }) {
 `agent.stop` → `controller.abort()` + 清空 pending（全部 reject 为 aborted）+ 发 `agent.done{stopped:true}`。
 
 不要在 stop 时杀已经在跑的 PTY 命令（那是用户终端里的一条真实命令，杀掉会留下半截状态）。
+
+**0.4.0 需求 7：WS 断开不再停任务。** 断线时服务端只把该 socket 的会话标成 orphaned，
+任务本身继续跑（终端命令照常执行、审批倒计时不重置）。重连后用 `agent.attach{aiSessionId}`
+接管：出口换成新 socket，并回一帧 `agent.state` 让前端恢复视图（见 §3.1 / §3.2）。
 
 ---
 

@@ -1962,6 +1962,8 @@ export async function startServer(options = {}) {
     remote,
     log,
     aiSessions,
+    // 仅供测试注入（默认 undefined → ws.mjs 回落 createAgentRunner，行为不变）。
+    createAgent: options.createAgent,
   });
 
   const handle = {
