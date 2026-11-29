@@ -4583,6 +4583,82 @@ button[disabled] {
 }
 
 /* =====================================================================
+ * 卡片分型（0.4.0 需求 9：按命令特征认出读文件 / 看目录 / 搜索 / git / 改文件）
+ *
+ * 用户原话：「ai会话的卡片种类很少，看看还需要加一些什么类型的卡片」
+ * 这里是那张卡的前端一半：服务端仍然只有 run_command / edit_file，卡片种类只由
+ * `app/ui/step-kinds.js` 的 classifyStep() 从命令头认出来，落到卡片的
+ * `data-view` 与 `className: "tool step-view-<view>"` 上。
+ *
+ * 只改三处视觉（卡的范围就这么大，不钺开）：
+ *   1. read：输出区就是代码块（等宽已经在 [data-role="agent-step-out"] 里了，
+ *      这里只把底色/左线定下来，不做行号）；
+ *   2. search：输出上方一行「命中 N 行」；
+ *   3. git diff / git show：`+` 行 .git-add、`-` 行 .git-del。
+ *
+ * 配色规矩：全部走变量，能复用就复用 ——
+ *   .git-add / .git-del **直接复用 .diff-add / .diff-del 同一对变量**
+ *   （--term-ok / --term-danger），与放大层里的 diff 看起来是同一套颜色，
+ *   不新造任何颜色。
+ *
+ * 一条硬约束：本段**不得改动**现有 DOM 结构约定 —— `agent-step-out` /
+ * `agent-step-out-toggle` / `agent-step-cmd` / data-status / data-step-id 一个不动，
+ * 新选择器都限定在 [data-view] 或新增的 .step-* / .git-* 类上。
+ * ===================================================================== */
+
+/* 卡片头的对象名（文件名 / 目录 / 搜索词 / git 子命令）：等宽、可省略，
+   但悬停有完整 title。宽度是弹性的 —— 工具名 + 对象 + 状态三段挤在一行里。 */
+[data-role="agent-step"] .tool-target {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  font-family: var(--term-mono);
+  font-size: 10.5px;
+  color: var(--term-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 分型后卡片左侧一条细线，一眼能分出「看」与「改」（不换底色，卡片框不变）。 */
+[data-role="agent-step"][data-view="read"],
+[data-role="agent-step"][data-view="list"],
+[data-role="agent-step"][data-view="search"],
+[data-role="agent-step"][data-view="git"] {
+  border-left: 2px solid var(--term-line-2);
+}
+[data-role="agent-step"][data-view="edit"] {
+  border-left: 2px solid var(--term-warn);
+}
+
+/* 1. 读文件卡：输出区当代码块看（等宽已继承，这里只管底色不透明、可横向滚动）。 */
+.step-view-read [data-role="agent-step-out"] {
+  background: var(--term-panel-solid);
+  overflow-x: auto;
+}
+
+/* 2. 搜索卡：「命中 N 行」在输出上方，用强调色而不是危险色（命中是结果，不是错误）。 */
+.step-search-count {
+  padding: 4px 8px 4px 30px;
+  border-top: 1px solid var(--term-line);
+  background: var(--term-bg);
+  font-size: 11px;
+  color: var(--term-accent);
+}
+
+/* 3. git diff / git show：+ / - 行上色，颜色与放大层的 .diff-add / .diff-del 同一套。 */
+.git-out {
+  padding: 6px 9px;
+}
+.git-line {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.git-add { color: var(--term-ok); }
+.git-del { color: var(--term-danger); }
+
+/* =====================================================================
  * 终端悬浮球（TASK-FIX17-L2，用户问题清单第 2 条）
  *
  * 一条铁律：**只允许追加**，不许改上面任何一行。本段的选择器以

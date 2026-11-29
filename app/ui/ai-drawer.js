@@ -28,6 +28,10 @@
 // Node 里是文件系统根，会 ENOENT。
 import { renderMarkdown } from "../vendor/markdown/markdown.js";
 
+// 0.4.0 需求 9：按命令特征给工具卡分型（读文件 / 看目录 / 搜索 / git / 改文件 / 跑命令）。
+// 纯函数模块，零 DOM 依赖 —— 所以 `node --test` 能直接 import 它做行为断言。
+import { classifyStep } from "./step-kinds.js";
+
 // V4-E：输入框拖拽高度持久化 key（逐字固定）。
 const COMPOSER_HEIGHT_KEY = "magpie.term.composerHeight";
 const COMPOSER_LINE_HEIGHT = 19.375;
@@ -240,11 +244,44 @@ function buildDiffBlock(diff) {
 }
 
 /**
+ * 这张卡是不是「按行上色的 git 输出」（git diff / git show）。
+ * 0.4.0 需求 9：只是渲染方式的开关，不引入任何服务端概念。
+ */
+function isGitDiffView(view) {
+  return view && view.view === "git" && (view.subject === "diff" || view.subject === "show");
+}
+
+/** 输出里非空行的条数（搜索卡的「命中 N 行」；空行不算命中）。 */
+function countOutputLines(output) {
+  if (typeof output !== "string" || output.length === 0) return 0;
+  return output.split("\n").filter((line) => line.trim().length > 0).length;
+}
+
+/**
+ * git diff / git show 的输出：逐行建节点，`+` 行加 .git-add、`-` 行加 .git-del，
+ * 其它行原色。**不用 innerHTML**（输出是命令回显，绝不能当 HTML 解释）。
+ *
+ * 外层容器沿用 `data-role="agent-step-out"` + `.tool-out`：折叠/展开那套一点没变，
+ * `data-collapsed` 仍然由调用方按 expandedSteps 设。
+ */
+function buildGitOutputLines(output) {
+  const box = el("pre", { "data-role": "agent-step-out", className: "tool-out git-out" });
+  const text = typeof output === "string" ? output : String(output);
+  for (const line of text.split("\n")) {
+    let className = "git-line";
+    if (line.startsWith("+")) className = "git-line git-add";
+    else if (line.startsWith("-")) className = "git-line git-del";
+    box.appendChild(el("div", { className }, line));
+  }
+  return box;
+}
+
+/**
  * 只为测试导出（`node --test` 里没有 jsdom，但 buildDiffBlock 是纯 DOM 构造 + 只读字段，
  * 用一份最小 fake document 就能**真跑**「字段缺失不许抛」那条断言）。
  * 浏览器运行时不使用这个导出。
  */
-export { buildDiffBlock, toReviewView, reviewHeadline, reviewDecisionText };
+export { buildDiffBlock, toReviewView, reviewHeadline, reviewDecisionText, buildGitOutputLines, countOutputLines };
 
 export default function createAiDrawer(elements) {
   const host = elements.host;
@@ -1336,12 +1373,16 @@ export default function createAiDrawer(elements) {
   }
 
   function buildToolCard(step, snapshot, index) {
+    // 0.4.0 需求 9：「卡片种类」从前端认出来 —— 服务端还是只有 run_command / edit_file。
+    const view = classifyStep(step);
     const stepEl = el("div", {
       "data-role": "agent-step",
       "data-index": String(step.index || index + 1),
       "data-status": step.status,
       "data-step-id": step.stepId,
-      className: "tool",
+      // 分型给样式与测试用（.step-view-read 等）；不影响既有属性。
+      "data-view": view.view,
+      className: `tool step-view-${view.view}`,
       // 0.4.0 需求 10：有审阅结论的步骤要能不裁切地露出四态角标的 tooltip
       // （`.tool` 原本是 overflow:hidden，会把悬停说明裁在卡片里）。
       // 没有 review 的老会话不写这个属性 → 样式与行为与以前完全一致。
@@ -1360,7 +1401,15 @@ export default function createAiDrawer(elements) {
     head.appendChild(
       el("span", { className: `dot dot-${dotTone(step.status)}`, title: stateText, "aria-label": stateText }),
     );
-    head.appendChild(el("span", { className: "tool-name" }, "run_command"));
+    // 卡片头的名字按**这一步实际在干什么**显示：以前写死 "run_command"，于是 H 卡的
+    // 「改文件」步骤也显示成跑命令，用户看不出这一步是在改文件。
+    head.appendChild(el("span", { className: "tool-name" }, view.label));
+    // subject（文件名 / 目录 / 搜索词 / git 子命令）跟在名字后面，取不到就不占位置。
+    if (view.subject) {
+      head.appendChild(
+        el("span", { className: "tool-target", "data-role": "agent-step-subject", title: view.subject }, `· ${view.subject}`),
+      );
+    }
     head.appendChild(el("span", { className: "tool-sep", "aria-hidden": "true" }, "·"));
     head.appendChild(el("span", { className: "tool-sub" }, stateText));
     const right = el("span", { className: "tool-right" });
@@ -1390,6 +1439,11 @@ export default function createAiDrawer(elements) {
       stepEl.appendChild(
         el("code", { "data-role": "agent-step-cmd", className: "tool-cmd" }, step.command),
       );
+    } else if (view.view === "edit" && step.editPath) {
+      // 改文件的步骤**不带 command**：以前这张卡的命令区是空的，用户看不到改的是哪个文件。
+      stepEl.appendChild(
+        el("code", { "data-role": "agent-step-cmd", className: "tool-cmd" }, step.editPath),
+      );
     }
     if (step.why) {
       stepEl.appendChild(el("div", { className: "step-why" }, step.why));
@@ -1406,10 +1460,28 @@ export default function createAiDrawer(elements) {
       stepEl.appendChild(buildReviewingLine());
     }
 
+    // 搜索卡：输出上方先给一句「命中 N 行」（输出为空时说「没有命中」）。
+    // 数字只数非空行 —— 空行不是「命中」。
+    if (view.view === "search") {
+      const hits = countOutputLines(step.output);
+      stepEl.appendChild(
+        el(
+          "div",
+          { "data-role": "step-search-count", className: "step-search-count" },
+          hits > 0 ? `命中 ${hits} 行` : "没有命中",
+        ),
+      );
+    }
+
     // 输出：默认只露 3 行（折叠），点「展开」看全部。
     if (step.output && step.output.length > 0) {
       const expanded = expandedSteps.has(step.stepId);
-      const out = el("pre", { "data-role": "agent-step-out", className: "tool-out" }, step.output);
+      // git diff / git show：逐行建节点上色（不用 innerHTML）；其它情况一整块 <pre> 不变。
+      // 两个分支的探针完全一样（`agent-step-out` + `data-collapsed` + 展开按钮），
+      // 所以折叠/展开与老测试都不受影响。
+      const out = isGitDiffView(view)
+        ? buildGitOutputLines(step.output)
+        : el("pre", { "data-role": "agent-step-out", className: "tool-out" }, step.output);
       if (!expanded) out.setAttribute("data-collapsed", "true");
       const foot = el("button", {
         type: "button",
