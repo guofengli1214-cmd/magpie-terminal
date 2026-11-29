@@ -445,6 +445,10 @@ export default function createAgentStore() {
           kind: step.kind === "note" ? "note" : step.kind === "edit" ? "edit" : "command",
           ...(typeof step.editPath === "string" && step.editPath ? { editPath: step.editPath } : {}),
           ...(step.diff && typeof step.diff === "object" ? { diff: step.diff } : {}),
+          // 0.4.0 需求 10：审阅结论跟着步骤落盘，重开抽屉时要原样接回来（不能是空白）。
+          // 实时帧（agent.step）不带 review —— 审阅结论走落盘 + 重开抽屉这条路径，
+          // 服务端协议不为它加字段。
+          ...(step.review && typeof step.review === "object" ? { review: step.review } : {}),
           status: pickStepStatus(step.status),
           command: typeof step.command === "string" ? step.command : "",
           why: "",
@@ -608,6 +612,9 @@ export default function createAgentStore() {
         kind: frame.kind === "note" ? "note" : frame.kind === "edit" ? "edit" : "command",
         ...(typeof frame.editPath === "string" && frame.editPath ? { editPath: frame.editPath } : {}),
         ...(frame.diff && typeof frame.diff === "object" ? { diff: frame.diff } : {}),
+        // 0.4.0 需求 10：**这里故意不接 review**。服务端的 agent.step 帧不带审阅结论
+        // （已决定走落盘，不为它改协议），所以实时帧上的 review 永远是空的；
+        // 历史步骤的 review 由上面的 restoreSession 从 GET /api/ai/sessions/:id 接回来。
         status: pickStepStatus(frame.status),
         command: typeof frame.command === "string" ? frame.command : "",
         why: typeof frame.why === "string" ? frame.why : "",

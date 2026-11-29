@@ -127,6 +127,87 @@ function formatDuration(ms) {
 }
 
 /**
+ * 把「两种来源的审阅数据」归一化成同一个视图对象（0.4.0 需求 10）。
+ *
+ * 为什么要它：审阅结论现在有两处要画 ——
+ *   ① 待确认卡（approval）上的字段名：`risk / effect / confirmWhy / reviewReason / reviewModel / reversible`；
+ *   ② 已执行步骤的 `step.review`：`risk / effect / reason / decision / tier / forcedBy / hit / justification / reviewModel / reversible`。
+ * 两者字段名不同，但用户看到的是同一件事。归一化后 `buildReviewMark` 只认一套名字，
+ * 确认卡的行为一个字都不变。
+ *
+ * 注：step.review 里**没有** `confirmWhy`，不要凭空造；它的「为什么」在 `reason` 里。
+ * 全部字段都可能是 null / 缺失，一律容错。
+ */
+function toReviewView(source) {
+  const input = source && typeof source === "object" ? source : {};
+  // step.review 走 `reason`；approval 走 `confirmWhy` / `reviewReason`。
+  // 顺序：confirmWhy → reason → reviewReason（第一个非空字符串胜）。
+  const reason = pickStr(input.reason);
+  const confirmWhy = pickStr(input.confirmWhy) || reason || pickStr(input.reviewReason);
+  const decision =
+    input.decision === "auto" || input.decision === "confirm"
+      ? input.decision
+      : // 旧数据只有 decision 不准的情况：拿不到就 none，不猜。
+        null;
+  return {
+    risk: ["safe", "caution", "danger"].includes(input.risk) ? input.risk : null,
+    effect: pickStr(input.effect) || null,
+    confirmWhy: confirmWhy || null,
+    // tooltip 里 risk=null 的分支靠它说真话（「judge 说的原因」）。
+    reviewReason: pickStr(input.reviewReason) || reason || null,
+    reviewModel: pickStr(input.reviewModel) || null,
+    reversible: typeof input.reversible === "boolean" ? input.reversible : null,
+    justification: pickStr(input.justification) || null,
+    decision,
+    tier: pickStr(input.tier) || null,
+    forcedBy: pickStr(input.forcedBy) || null,
+    hit: pickStr(input.hit) || null,
+  };
+}
+
+/** 空串 / null / undefined / 非字符串一律当「没有」（不许把 null 显示成文字）。 */
+function pickStr(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * 已执行步骤的审阅一句话（0.4.0 需求 10 的重点）。
+ *
+ * 三种情况分开说，**不许混成一句「已放行」**：
+ *   ① AI 自己判的自动放行（decision=auto，没有 forcedBy）→ 说明「为什么没问你」；
+ *   ② 用户点过「剩下的都自动执行」（forcedBy=autoRest）→ 说清这一条属于那个授权范围；
+ *   ③ 问过用户（decision=confirm）→ 说「问过你」。
+ * reason 为空就如实说没有记录，不许编理由。
+ */
+function reviewHeadline(review) {
+  const view = toReviewView(review);
+  const why = view.reviewReason;
+  if (view.decision === "confirm") {
+    return why ? `问过你：${why}` : "问过你，但没记录原因";
+  }
+  // 用户点过「剩下的都自动执行」：这是他自己的授权，不用说成 AI 的判断；
+  // 但要说清这一条确实落在这个范围里（所以没再问你）。
+  if (view.forcedBy === "autoRest") {
+    return "按你的「剩下的都自动执行」，放行了这一条";
+  }
+  if (view.decision === "auto") {
+    return why ? `AI 自己放行了：${why}` : "AI 自己放行了，但没有记录理由";
+  }
+  // decision 缺失：不知道是自动放行还是问过你，**不许猜**（猜成自动放行
+  // 等于把“问过你”说成“没问你”，那是最坏的一种错）。
+  return why ? `审阅结论：${why}（没记是自动放行还是问过你）` : "这一步的审阅结论没记全";
+}
+
+/** 放大层里的完整判定（人话，不暴露 tier / guardOk / aligned 这类内部字段）。 */
+function reviewDecisionText(review) {
+  const view = toReviewView(review);
+  if (view.decision === "confirm") return "问过你才执行（没有自动放行）";
+  if (view.forcedBy === "autoRest") return "按你的授权自动执行（属于「剩下的都自动执行」的范围）";
+  if (view.decision === "auto") return "AI 自己放行，没问你";
+  return "没记录是自动放行还是问过你";
+}
+
+/**
  * 把服务端 `diff` 对象画成行（0.4.0 需求 8/9）。
  *
  * 服务端 H 卡给的形状：`{hunks:[{op:"ctx"|"add"|"del", oldLine, newLine, text}], added, removed, truncated}`。
@@ -163,7 +244,7 @@ function buildDiffBlock(diff) {
  * 用一份最小 fake document 就能**真跑**「字段缺失不许抛」那条断言）。
  * 浏览器运行时不使用这个导出。
  */
-export { buildDiffBlock };
+export { buildDiffBlock, toReviewView, reviewHeadline, reviewDecisionText };
 
 export default function createAiDrawer(elements) {
   const host = elements.host;
@@ -990,9 +1071,16 @@ export default function createAiDrawer(elements) {
     return pool.filter((item) => !ids.has(item.stepId));
   }
 
-  /** 角标四态 + tooltip 两段（TASK-V4-H §5.6）。 */
-  function buildReviewMark(approval) {
-    const key = ["safe", "caution", "danger"].includes(approval.risk) ? approval.risk : "none";
+  /**
+   * 角标四态 + tooltip 两段（TASK-V4-H §5.6）。
+   *
+   * 0.4.0 需求 10：入参改成**归一化后的审阅视图**（`toReviewView` 的输出），
+   * 确认卡与已执行步骤共用这一个渲染。字段名仍然是确认卡那套
+   * （risk / effect / confirmWhy / reviewReason / reviewModel / reversible），
+   * 所以 existing 确认卡的行为一个字都没变。
+   */
+  function buildReviewMark(view) {
+    const key = ["safe", "caution", "danger"].includes(view.risk) ? view.risk : "none";
     const state = REVIEW_STATE[key];
     const mark = el("span", {
       "data-role": "approval-review",
@@ -1013,7 +1101,7 @@ export default function createAiDrawer(elements) {
       el(
         "p",
         {},
-        approval.effect ||
+        view.effect ||
           (state.state === "none"
             ? "审阅服务没给出结论，这一条没有效果评估可看。"
             : "审阅没有给出这一段的具体影响。"),
@@ -1025,19 +1113,19 @@ export default function createAiDrawer(elements) {
       el(
         "p",
         {},
-        approval.confirmWhy ||
+        view.confirmWhy ||
           (state.state === "none"
-            ? approval.reviewReason
-              ? `${approval.reviewReason}，所以没有送审：一定要你亲自看过这条命令才行。`
+            ? view.reviewReason
+              ? `${view.reviewReason}，所以没有送审：一定要你亲自看过这条命令才行。`
               : "审阅不可用，按「需要确认」处理：一定要你亲自看过这条命令才行。"
             : "审阅没有说明为什么要你确认；按当前安全档位，这条不会自动执行。"),
       ),
     );
     const metaParts = [];
-    if (approval.reviewModel) metaParts.push(`审核 AI · ${approval.reviewModel}`);
-    metaParts.push(`risk=${approval.risk || "null"}`);
-    if (approval.reversible !== null && approval.reversible !== undefined) {
-      metaParts.push(`reversible=${approval.reversible === true}`);
+    if (view.reviewModel) metaParts.push(`审核 AI · ${view.reviewModel}`);
+    metaParts.push(`risk=${view.risk || "null"}`);
+    if (view.reversible !== null && view.reversible !== undefined) {
+      metaParts.push(`reversible=${view.reversible === true}`);
     }
     tip.appendChild(el("div", { className: "rt-foot" }, metaParts.join(" · ")));
     mark.appendChild(tip);
@@ -1125,7 +1213,8 @@ export default function createAiDrawer(elements) {
     actions.append(run, rest, skip);
     card.appendChild(actions);
     // 右下角角标（四态 + tooltip 两段）。
-    card.appendChild(buildReviewMark(approval));
+    // 0.4.0 需求 10：归一化后再画，与已执行步骤用同一套渲染。
+    card.appendChild(buildReviewMark(toReviewView(approval)));
     // 放大视图：命令全文 + 文件 + diff + 理由/影响/审阅判断（0.4.0 需求 9）。
     const zoomNodes = [];
     if (approval.command) zoomNodes.push(el("pre", { className: "zoom-cmd" }, approval.command));
@@ -1135,6 +1224,8 @@ export default function createAiDrawer(elements) {
     if (approval.effect) zoomNodes.push(el("div", { className: "zoom-why" }, `${TIP_TITLE_EFFECT}：${approval.effect}`));
     if (approval.confirmWhy) zoomNodes.push(el("div", { className: "zoom-why" }, `${TIP_TITLE_WHY}：${approval.confirmWhy}`));
     if (approval.justification) zoomNodes.push(el("div", { className: "zoom-why" }, `审阅判断：${approval.justification}`));
+    // 0.4.0 需求 10：审核 AI 的模型名也要能在放大层里看到（tooltip 里只有一行小字）。
+    if (approval.reviewModel) zoomNodes.push(el("div", { className: "zoom-why" }, `审核 AI：${approval.reviewModel}`));
     card.appendChild(buildZoomButton(approval.path ? "改文件" : "要你确认的命令", zoomNodes));
     return card;
   }
@@ -1168,6 +1259,65 @@ export default function createAiDrawer(elements) {
     return wrap;
   }
 
+  /**
+   * 已执行步骤的审阅行（0.4.0 需求 10）。
+   *
+   * 只在 `step.review` 真的存在时画（老会话没有 → 一个像素都不多出来）。
+   * 位置：放在卡片**底部**（输出/按钮之后）—— 审阅结论是「这条命令是什么意思」的
+   * 元信息，不是命令本身；插在命令代码块中间会把「命令 + 输出」的阅读段落切开。
+   *
+   * DOM 契约（与上面 composer 那段同一种记法，探针/测试靠它们定位）：
+   *   一行仓库节点 `data-role="agent-step-review"` + `data-decision="auto|confirm"`，
+   *   类名 `.step-review` / `.step-review-auto` / `.step-review-confirm`，
+   *   行尾挂四态角标（`data-role="approval-review"`，与确认卡同一个渲染）。
+   *
+   * 文案分三支（见 `reviewHeadline`），每支都挂同一个四态角标（hover 看细节）。
+   */
+  function buildStepReview(review) {
+    const view = toReviewView(review);
+    const auto = view.decision === "confirm" ? "confirm" : "auto";
+    const line = el("div", {
+      "data-role": "agent-step-review",
+      "data-decision": auto,
+      className: `step-review ${auto === "auto" ? "step-review-auto" : "step-review-confirm"}`,
+    });
+    const glyph = el(
+      "span",
+      { className: "step-review-glyph", "aria-hidden": "true" },
+      auto === "auto" ? "⇢" : "?",
+    );
+    line.append(glyph, el("span", { className: "step-review-text" }, reviewHeadline(review)));
+    // 四态角标复用（tooltip 里有 effect / why / 模型名），放在行尾。
+    line.appendChild(buildReviewMark(view));
+    return line;
+  }
+
+  /**
+   * 放大层里的审阅全文（0.4.0 需求 10）。
+   *
+   * 放大层是「看全文」的地方，所以这里把能说的全铺开：判定中文说明、为什么、
+   * 执行后会发生什么、审阅 AI 的一句话依据、审核 AI 的模型名。
+   * 内部字段名（tier / guardOk / aligned）一个都不给用户看。
+   */
+  function buildStepReviewZoom(review) {
+    const view = toReviewView(review);
+    const box = el("div", { "data-role": "agent-step-review-zoom", className: "step-review zoom-review" });
+    box.appendChild(el("div", { className: "zoom-review-head" }, `这件事 AI 怎么判：${reviewDecisionText(review)}`));
+    if (view.decision === "confirm") {
+      box.appendChild(
+        el("div", { className: "zoom-why" }, view.reviewReason ? `为什么问你：${view.reviewReason}` : "为什么问你：没记录原因"),
+      );
+    } else {
+      box.appendChild(
+        el("div", { className: "zoom-why" }, view.reviewReason ? `为什么没问你：${view.reviewReason}` : "为什么没问你：没有记录理由"),
+      );
+    }
+    if (view.effect) box.appendChild(el("div", { className: "zoom-why" }, `${TIP_TITLE_EFFECT}：${view.effect}`));
+    if (view.justification) box.appendChild(el("div", { className: "zoom-why" }, `审阅判断：${view.justification}`));
+    if (view.reviewModel) box.appendChild(el("div", { className: "zoom-why" }, `审核 AI：${view.reviewModel}`));
+    return box;
+  }
+
   /** 审阅中的那一行（TASK-FIX17-J R5）：灰色，带一句「最多 60 秒」。 */
   function buildReviewingLine() {
     // 60 秒对应 REVIEW_TIMEOUT_MS；前端不自己算超时，只说实话。
@@ -1192,6 +1342,10 @@ export default function createAiDrawer(elements) {
       "data-status": step.status,
       "data-step-id": step.stepId,
       className: "tool",
+      // 0.4.0 需求 10：有审阅结论的步骤要能不裁切地露出四态角标的 tooltip
+      // （`.tool` 原本是 overflow:hidden，会把悬停说明裁在卡片里）。
+      // 没有 review 的老会话不写这个属性 → 样式与行为与以前完全一致。
+      ...(step.review ? { "data-has-review": "true" } : {}),
     });
 
     const head = el("div", { className: "tool-head" });
@@ -1224,7 +1378,9 @@ export default function createAiDrawer(elements) {
     if (step.diff) zoomNodes.push(buildDiffBlock(step.diff));
     if (step.output) zoomNodes.push(el("pre", { className: "zoom-out" }, step.output));
     if (step.userText) zoomNodes.push(el("div", { className: "zoom-why" }, step.userText));
-    if (!step.command && !step.output && !step.userText) {
+    // 0.4.0 需求 10：审阅结论也进放大层（这里可以铺全文：为什么、影响、依据、模型名）。
+    if (step.review) zoomNodes.push(buildStepReviewZoom(step.review));
+    if (!step.command && !step.output && !step.userText && !step.review) {
       zoomNodes.push(el("div", { className: "zoom-empty" }, "这一步没有可展开的内容。"));
     }
     head.appendChild(buildZoomButton(step.kind === "edit" ? "改文件" : "命令", zoomNodes));
@@ -1271,6 +1427,14 @@ export default function createAiDrawer(elements) {
         render(agentStore.getSnapshot());
       });
       stepEl.append(out, foot);
+    }
+
+    // 0.4.0 需求 10：审阅结论跟着卡片走，命令执行完也不消失。
+    // 放在卡片**最底部**：审阅是「这条命令到底怎么回事」的元信息，不是命令本身；
+    // 插在头像/命令/输出之间会把「命令 → 输出」的阅读段落切成两半。
+    // 老会话没有 step.review → 一个像素都不多出来。
+    if (step.review) {
+      stepEl.appendChild(buildStepReview(step.review));
     }
 
     const approval = approvalForStep(snapshot, step.stepId);
