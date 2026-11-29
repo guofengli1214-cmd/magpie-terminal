@@ -724,6 +724,13 @@ AI 在终端里跑一条长命令时，整个 SSE 流是静止的：一旦静默
 `...(frame.review && typeof frame.review === "object" ? { review: frame.review } : {})`——
 老服务端或没带 review 的后续帧不会把已有结论抹掉。
 
+## 6.11 在跑的会话被 restore 时的合并（0.4.0 b11fix）
+
+内存里这条会话还在跑（`isLiveSession` 为真）时，`restoreSession` 走的是**合并**而不是整条重建：
+每一轮按磁盘顺序重建步骤、把内存里磁盘还没有的那一步（正在跑、还没落盘）接在轮末，
+问题 / 总结 / why / 退出码只在字段为空时从磁盘补齐、非空一律保留内存值，
+并且合并路径**从不改会话级 `status`**（既不抬成 `awaiting`、也不判成 `done`）。
+
 ---
 
 ## 7. 前端状态模型（`app/core/agent-store.js` 新增）

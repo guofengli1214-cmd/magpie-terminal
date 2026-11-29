@@ -711,3 +711,235 @@ test("缺陷1：没在跑的会话仍然整条重建（并把 why / exitCode / d
   assert.equal(snapshot.steps[0].durationMs, 128, "缺陷2：durationMs 要读磁盘值");
   assert.equal(snapshot.steps[0].review.reason, "只读命令", "review 照旧透传");
 });
+
+// ---------------------------------------------------------------- 0.4.0 b11fix
+//
+// 上一轮（b10fix）修好了「切标签把在跑的任务判成已完成」，但独立核验在 c46db35 上
+// 又跑出 5 条新的（全部在 mergeLiveSession / fillMissingStepFields 里）：
+//   1. 顺序错乱：磁盘有、内存没有的旧步骤被 push 到轮末 → index [1,5,3,4,5] 重复+逆序
+//   2. 跨轮混排：磁盘 round 在内存里没有对应轮次时 `|| lastTurn(session)` → 挂到末轮
+//   3. 假 awaiting：合并路径把会话 status 抬成 awaiting 而 pendingApprovals 仍是 0
+//   4. 提问永久空白：knownRounds 整轮跳过 message → 刷新时在跑那一轮的 question 永远空
+//   5. 空对象挡住补齐：内存 review 是 {} 时 `!target.review` 为 false
+//
+// 下面每条都按「磁盘顺序重新落位、只补空字段、从不改会话级 status」写死期望值。
+
+function liveStore(id, terminalId) {
+  const store = createAgentStore();
+  store.setSessionsList([{ id, terminalId, title: "T", updatedAt: 1, messageCount: 2, status: "open" }]);
+  store.focusTerminal(terminalId, { shell: "bash" });
+  store.selectSession(id);
+  return store;
+}
+
+test("b11fix 缺陷 1：磁盘里早于当前步的历史步骤按磁盘顺序落位，不追加到轮末", () => {
+  const store = liveStore("B1", "tb1");
+  // 内存现场：k1 已落盘（done），k5 正在跑（index=5）。模拟断线重连后 agent.attach
+  // 只回 agent.state（不含步骤内容），所以 k2/k3/k4 在内存里根本不存在。
+  store.beginRun({ requestId: "rb1", question: "帮我看看磁盘" });
+  store.onStep({ stepId: "k1", requestId: "rb1", index: 1, status: "done", command: "ls", why: "先看看", exitCode: 0 });
+  store.onState({ requestId: "rb1", sessionId: "B1", round: 1, status: "running", steps: 4 });
+  store.onStep({ stepId: "k5", requestId: "rb1", index: 5, status: "running", command: "du -sh build", why: "看占用" });
+
+  store.restoreSession("B1", {
+    id: "B1",
+    terminalId: "tb1",
+    status: "open",
+    messages: [{ role: "user", text: "帮我看看磁盘", round: 1 }],
+    steps: [
+      { stepId: "k1", command: "ls", status: "done", output: "a", round: 1, why: "先看看", exitCode: 0 },
+      { stepId: "k2", command: "df -h", status: "done", output: "71%", round: 1, why: "看分区", exitCode: 0 },
+      { stepId: "k3", command: "du -sh .", status: "done", output: "1.2G", round: 1, why: "看占用", exitCode: 0 },
+      { stepId: "k4", command: "find . | wc -l", status: "done", output: "1234", round: 1, why: "数文件", exitCode: 0 },
+      { stepId: "k5", command: "du -sh build", status: "running", round: 1, why: "看占用" },
+    ],
+  });
+
+  const turn = store.getSnapshot().turns[0];
+  assert.deepEqual(
+    turn.steps.map((step) => step.stepId),
+    ["k1", "k2", "k3", "k4", "k5"],
+    "真实施工顺序是 k1→k2→k3→k4→k5（k5 正在跑），不许变成 k1→k5→k2→k3→k4",
+  );
+  assert.deepEqual(
+    turn.steps.map((step) => step.index),
+    [1, 2, 3, 4, 5],
+    "整轮重排：index 必须严格递增、不重复（以前是 [1,5,3,4,5]）",
+  );
+});
+
+test("b11fix 缺陷 2：磁盘早期轮次的步骤各自落回自己的轮次，不许挂进正在跑的末轮", () => {
+  const store = liveStore("B2", "tb2");
+  // 内存里只有第 3 轮（刷新后靠 agent.state 接管）；第 1/2 轮的 message 已被 trimSession 裁掉。
+  store.onState({ requestId: "rb2", sessionId: "B2", round: 3, status: "running", steps: 2 });
+  store.onStep({ stepId: "cur2", requestId: "rb2", index: 2, status: "running", command: "make", why: "正在编译" });
+
+  store.restoreSession("B2", {
+    id: "B2",
+    terminalId: "tb2",
+    status: "open",
+    messages: [{ role: "user", text: "第三问", round: 3 }],
+    steps: [
+      { stepId: "old1", command: "ls", status: "done", round: 1, why: "很早以前的一步", exitCode: 0 },
+      { stepId: "old2", command: "df -h", status: "done", round: 2, why: "上一轮的一步", exitCode: 0 },
+      { stepId: "cur1", command: "npm ci", status: "done", round: 3, why: "本轮第一步", exitCode: 0 },
+      { stepId: "cur2", command: "make", status: "running", round: 3, why: "正在编译" },
+    ],
+  });
+
+  const snapshot = store.getSnapshot();
+  const t3 = snapshot.turns.find((turn) => turn.round === 3);
+  assert.deepEqual(
+    t3.steps.map((step) => step.stepId),
+    ["cur1", "cur2"],
+    "第 3 轮里只许有第 3 轮的步骤（以前混进了 diskRound=1/2 的 old1/old2）",
+  );
+  const t1 = snapshot.turns.find((turn) => turn.round === 1);
+  const t2 = snapshot.turns.find((turn) => turn.round === 2);
+  assert.deepEqual(t1.steps.map((step) => step.stepId), ["old1"], "round=1 的旧步骤要新建第 1 轮来放");
+  assert.deepEqual(t2.steps.map((step) => step.stepId), ["old2"], "round=2 的旧步骤要新建第 2 轮来放");
+  assert.deepEqual(
+    snapshot.turns.map((turn) => turn.round),
+    [1, 2, 3],
+    "session.turns 必须按 round 升序",
+  );
+  assert.deepEqual(
+    t3.steps.map((step) => step.index),
+    [1, 2],
+    "第 3 轮 index 严格递增（以前是 [2,2,3,4]）",
+  );
+});
+
+test("b11fix 缺陷 3：磁盘里的旧 awaiting 步骤不许把会话 status 抬成 awaiting", () => {
+  const store = liveStore("B3", "tb3");
+  store.beginRun({ requestId: "rb3", question: "跑点东西" });
+  store.onStep({ stepId: "d1", requestId: "rb3", index: 1, status: "running", command: "npm test", why: "跑测试" });
+  const before = store.getSnapshot();
+  assert.equal(before.status, "running", "前置：任务正在跑");
+  assert.equal(before.pendingApprovals.length, 0, "前置：没有任何待确认卡");
+
+  // 用户刚点「同意」、前端已收到 running 帧，但 recordStep 的异步写链还没落完 → 磁盘上仍是 awaiting。
+  store.restoreSession("B3", {
+    id: "B3",
+    terminalId: "tb3",
+    status: "open",
+    messages: [{ role: "user", text: "跑点东西", round: 1 }],
+    steps: [{ stepId: "d1", command: "npm test", status: "awaiting", round: 1, why: "跑测试" }],
+  });
+
+  const after = store.getSnapshot();
+  assert.equal(after.status, "running", "合并路径不许改会话级 status（以前被抬成 awaiting 且拉不回来）");
+  assert.equal(after.pendingApprovals.length, 0, "status=awaiting 而待确认=0 是自相矛盾的画面");
+  assert.equal(
+    after.steps.find((step) => step.stepId === "d1").status,
+    "running",
+    "内存里那一步仍是 running",
+  );
+});
+
+test("b11fix 缺陷 4：刷新时在跑那一轮的 question / summary 从磁盘补回来，且不覆盖内存已有的", () => {
+  const store = liveStore("B4", "tb4");
+  // 刷新页面：内存是空的 → agent.state 建一个 question="" 的占位轮。
+  store.onState({ requestId: "rb4", sessionId: "B4", round: 2, status: "running", steps: 1 });
+  store.onStep({ stepId: "live2", requestId: "rb4", index: 1, status: "running", command: "npm run build", why: "正在构建" });
+  assert.equal(store.getSnapshot().turns[0].question, "", "前置：占位轮的 question 是空的");
+
+  store.restoreSession("B4", {
+    id: "B4",
+    terminalId: "tb4",
+    status: "open",
+    messages: [
+      { role: "user", text: "第一问（磁盘）", round: 1 },
+      { role: "assistant", text: "第一答（磁盘）", round: 1 },
+      { role: "user", text: "帮我构建一下这个项目", round: 2 },
+    ],
+    steps: [
+      { stepId: "old1", command: "ls", status: "done", round: 1, why: "先看看", exitCode: 0 },
+      { stepId: "live2", command: "npm run build", status: "running", round: 2, why: "正在构建" },
+    ],
+  });
+
+  const snapshot = store.getSnapshot();
+  const r2 = snapshot.turns.find((turn) => turn.round === 2);
+  assert.equal(r2.question, "帮我构建一下这个项目", "空字段才补：以前整轮跳过 → 用户提问那一行永远空白");
+  assert.equal(r2.summary, "", "第 2 轮磁盘上没有 assistant 消息，summary 保持空（不许被第 1 轮的污染）");
+
+  // 反向断言：内存 question 非空时，磁盘的旧文本不许覆盖它。
+  const other = liveStore("B4b", "tb4b");
+  other.beginRun({ requestId: "rb4b", question: "内存里的问题" });
+  other.onStep({ stepId: "x1", requestId: "rb4b", index: 1, status: "running", command: "ls", why: "看" });
+  other.restoreSession("B4b", {
+    id: "B4b",
+    terminalId: "tb4b",
+    status: "open",
+    messages: [{ role: "user", text: "磁盘上的旧问题", round: 1 }],
+    steps: [{ stepId: "x1", command: "ls", status: "running", round: 1, why: "看" }],
+  });
+  assert.equal(
+    other.getSnapshot().turns[0].question,
+    "内存里的问题",
+    "内存 question 非空时不许被磁盘旧文本覆盖",
+  );
+});
+
+test("b11fix 缺陷 5：内存 review 是空对象时，磁盘那份要补得进来", () => {
+  const store = liveStore("B5", "tb5");
+  store.beginRun({ requestId: "rb5", question: "看" });
+  // 帧带了一个空的 review 对象（`!{}` 为 false → 以前磁盘那份永远补不进来）
+  store.onStep({ stepId: "k1", requestId: "rb5", index: 1, status: "running", command: "ls", why: "看", review: {} });
+  assert.deepEqual(store.getSnapshot().steps[0].review, {}, "前置：内存 review 是空对象");
+
+  store.restoreSession("B5", {
+    id: "B5",
+    terminalId: "tb5",
+    status: "open",
+    messages: [{ role: "user", text: "看", round: 1 }],
+    steps: [
+      { stepId: "k1", command: "ls", status: "running", round: 1, why: "看", review: { decision: "auto", reason: "只读操作" } },
+    ],
+  });
+
+  const k1 = store.getSnapshot().steps.find((step) => step.stepId === "k1");
+  assert.equal(k1.review.decision, "auto", "空对象算「没有」，磁盘那份要补进来");
+  assert.equal(k1.review.reason, "只读操作");
+});
+
+test("b11fix 回归：合并补进来的步骤不许用磁盘旧值覆盖内存已有的字段", () => {
+  const store = liveStore("B6", "tb6");
+  store.beginRun({ requestId: "rb6", question: "跑点东西" });
+  store.onStep({
+    stepId: "d1",
+    requestId: "rb6",
+    index: 1,
+    status: "running",
+    command: "npm test",
+    why: "内存里的理由",
+    output: "内存里的输出",
+  });
+  store.restoreSession("B6", {
+    id: "B6",
+    terminalId: "tb6",
+    status: "open",
+    messages: [{ role: "user", text: "跑点东西", round: 1 }],
+    steps: [
+      {
+        stepId: "d1",
+        command: "npm test",
+        status: "awaiting",
+        why: "磁盘里的旧理由",
+        output: "磁盘里的旧输出",
+        exitCode: 7,
+        durationMs: 99,
+        round: 1,
+      },
+    ],
+  });
+
+  const d1 = store.getSnapshot().steps.find((step) => step.stepId === "d1");
+  assert.equal(d1.status, "running", "内存的 status 优先（磁盘旧值 awaiting 不许改掉它）");
+  assert.equal(d1.why, "内存里的理由", "why 不被磁盘旧值覆盖");
+  assert.equal(d1.output, "内存里的输出", "output 不被磁盘旧值覆盖");
+  assert.equal(d1.exitCode, 7, "内存没有的字段（null）才从磁盘补");
+  assert.equal(d1.durationMs, 99, "durationMs 同理");
+});
+

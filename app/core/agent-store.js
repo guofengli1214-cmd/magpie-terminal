@@ -334,7 +334,8 @@ export default function createAgentStore() {
     }
     if (!target.editPath && disk.editPath) target.editPath = disk.editPath;
     if (!target.diff && disk.diff) target.diff = disk.diff;
-    if (!target.review && disk.review) target.review = disk.review;
+    // 0.4.0 b11fix 缺陷 5：内存里是空对象 {} 时也算「没有」，磁盘那份要补得进来。
+    if ((!target.review || Object.keys(target.review).length === 0) && disk.review) target.review = disk.review;
     if (!target.userText && disk.userText) target.userText = disk.userText;
     if (target.kind !== "note" && target.kind !== "edit" && disk.kind !== "command") target.kind = disk.kind;
   }
@@ -364,6 +365,9 @@ export default function createAgentStore() {
    * 正在跑的会话被 restore 时走这里：**只合并补齐，不重建**（0.4.0 b10fix 缺陷 1）。
    *
    * 磁盘上只会有已经落盘的步骤（正在跑的那一步还没写完），所以重建 = 抹掉现场。
+   * 0.4.0 b11fix：轮次内**按磁盘顺序重建**，内存里磁盘还没有的步骤（正在跑的那一步）
+   * 接在末尾；磁盘有、内存没有的轮次各自新建轮次，绝不挂到末轮；
+   * 会话级 status 一律保持内存值。
    */
   function mergeLiveSession(session, messages, diskSteps) {
     const turnOf = (round) => {
@@ -374,31 +378,66 @@ export default function createAgentStore() {
       }
       return turn;
     };
-    // 内存里已经有的轮次：整轮跳过（可能是正在跑的那一轮，磁盘那份是旧的）。
-    const knownRounds = new Set(session.turns.map((turn) => turn.round));
+
+    // 1) 消息层：磁盘有、内存没有的轮次整轮补；内存已有的轮次**只补空字段**，绝不覆盖。
     for (const message of messages) {
       const round = roundOf(message.round);
-      if (knownRounds.has(round)) continue;
       const turn = turnOf(round);
-      if (message.role === "user") turn.question = typeof message.text === "string" ? message.text : turn.question;
-      else if (message.role === "assistant") turn.summary = typeof message.text === "string" ? message.text : turn.summary;
-      if (typeof message.reasoning === "string" && message.reasoning.length > 0) turn.reasoning = message.reasoning;
-    }
-    for (const disk of diskSteps) {
-      const found = findStep(session, disk.stepId);
-      if (found.step) {
-        fillMissingStepFields(found.step, disk);
-        continue;
+      const text = typeof message.text === "string" ? message.text : "";
+      if (message.role === "user") {
+        if (!turn.question && text) turn.question = text;
+      } else if (message.role === "assistant") {
+        if (!turn.summary && text) turn.summary = text;
       }
-      // 磁盘有、内存没有（例如刚刷新过）：按 round 插到对应轮，没有那一轮就挂末轮末尾。
-      const turn = session.turns.find((item) => item.round === disk.round) || lastTurn(session);
-      if (!turn) continue;
-      turn.steps.push({ ...disk, index: turn.steps.length + 1 });
+      if (!turn.reasoning && typeof message.reasoning === "string" && message.reasoning.length > 0) {
+        turn.reasoning = message.reasoning;
+      }
     }
-    // status 保持内存值（running/awaiting）；只有磁盘里有 awaiting 而内存一条都没有时升为 awaiting。
-    const memoryAwaiting = session.turns.some((turn) => turn.steps.some((step) => step.status === "awaiting"));
-    const diskAwaiting = diskSteps.some((step) => step.status === "awaiting");
-    if (!memoryAwaiting && diskAwaiting) session.status = "awaiting";
+
+    // 2) 步骤层：每一轮先按磁盘顺序排（历史是对的），内存里磁盘没有的（正在跑的那一步）接在后面。
+    const byRound = new Map();
+    for (const disk of diskSteps) {
+      const round = roundOf(disk.round);
+      if (!byRound.has(round)) byRound.set(round, []);
+      byRound.get(round).push(disk);
+    }
+    for (const [round, list] of byRound) {
+      // 先拿已有轮次（没有就先不建：整轮都落在「内存别处」时不留空轮次）。
+      const existing = session.turns.find((item) => item.round === round);
+      const memoryById = new Map((existing ? existing.steps : []).map((step) => [step.stepId, step]));
+      const ordered = [];
+      const placed = new Set();
+      for (const disk of list) {
+        if (placed.has(disk.stepId)) continue; // 磁盘自己重复了一条 → 只留第一条
+        const mem = memoryById.get(disk.stepId);
+        if (mem) {
+          fillMissingStepFields(mem, disk);
+          ordered.push(mem);
+          placed.add(disk.stepId);
+          memoryById.delete(disk.stepId);
+          continue;
+        }
+        // 同一条 stepId 在内存的**别的轮次**里已经有了（内存那份的轮次更新，磁盘的 round 是旧的
+        // —— onState 对齐轮次号进会出现这种情况），或磁盘自己重复了一条：
+        // 留在它原来的位置上就地补字段，绝不在这一轮再造一个重复节点。
+        const elsewhere = findStep(session, disk.stepId).step;
+        if (elsewhere) {
+          fillMissingStepFields(elsewhere, disk);
+          placed.add(disk.stepId);
+          continue;
+        }
+        ordered.push({ ...disk, index: 1 });
+        placed.add(disk.stepId);
+      }
+      if (ordered.length === 0 && !existing) continue;
+      const turn = turnOf(round);
+      // 内存里磁盘还没有的步骤（还没落盘的当前步骤）→ 接在本轮末尾，顺序上确实最新。
+      for (const step of memoryById.values()) ordered.push(step);
+      turn.steps = ordered.map((step, i) => ({ ...step, index: i + 1 }));
+    }
+
+    // 3) 会话级 status 一律保持内存值：合并路径不许把 status 抬成 awaiting。
+    //    （内存真有 awaiting 步骤时 status 早就已经是 awaiting 了，不需要这里再改。）
   }
 
   return {
