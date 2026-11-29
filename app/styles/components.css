@@ -4333,6 +4333,152 @@ button[disabled] {
 }
 
 /* =====================================================================
+ * 卡片放大（0.4.0 需求 9：ai 会话栏内的各种卡片可以放大看完整内容）
+ *
+ * 一层遮罩 + 中央一个白板（.card-zoom / .card-zoom-box）：点任意卡片右上角的
+ * 「⤢」把命令、完整输出、diff 铺进来，点遮罩 / ✕ / Esc 关闭。
+ *
+ * 挂在抽屉根节点 `[data-role="ai-drawer"]` 里（position:absolute; inset:0），
+ * 所以只盖抽屉、不盖终端；抽屉一关它跟着走（visibility 由抽屉统一控制）。
+ *
+ * 颜色全部走变量：`--term-*` 是本仓的既有令牌（见 tokens.css），不新定义全局变量。
+ * diff 的增/删用 `--term-ok` / `--term-danger`（主题跟着 magpie 走）。
+ * ===================================================================== */
+
+.card-zoom-btn {
+  margin-left: auto;
+  border: 1px solid var(--term-line-2);
+  background: transparent;
+  color: var(--term-muted);
+  border-radius: 5px;
+  width: 22px;
+  height: 22px;
+  line-height: 1;
+  font-size: 12px;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.card-zoom-btn:hover {
+  color: var(--term-fg);
+  border-color: var(--term-accent);
+}
+
+.card-zoom {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--term-panel-bg) 70%, transparent);
+  backdrop-filter: blur(2px);
+}
+
+.card-zoom[hidden] { display: none; }
+
+.card-zoom-box {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 860px;
+  max-height: 100%;
+  background: var(--term-panel-bg);
+  border: 1px solid var(--term-line-2);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.card-zoom-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--term-line);
+}
+
+.card-zoom-title {
+  flex: 1 1 auto;
+  font-size: 12px;
+  color: var(--term-muted);
+}
+
+.card-zoom-close {
+  border: 0;
+  background: transparent;
+  color: var(--term-muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 4px;
+}
+
+.card-zoom-close:hover { color: var(--term-fg); }
+
+.card-zoom-body {
+  overflow: auto;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--term-fg-2);
+}
+
+.card-zoom-body pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0 0 8px;
+}
+
+.zoom-cmd,
+.zoom-out { font-family: var(--term-mono); }
+
+.zoom-why,
+.zoom-path,
+.zoom-empty {
+  color: var(--term-muted);
+  margin-bottom: 8px;
+}
+
+.agent-diff {
+  margin: 6px 0;
+  border: 1px solid var(--term-line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.diff-head {
+  display: flex;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--term-line);
+  font-size: 11px;
+}
+
+.diff-add-count { color: var(--term-ok); }
+.diff-del-count { color: var(--term-danger); }
+.diff-note { color: var(--term-muted); }
+
+.diff-body {
+  margin: 0;
+  padding: 6px 8px;
+  font-family: var(--term-mono);
+  font-size: 11px;
+  overflow: auto;
+  max-height: 320px;
+}
+
+.diff-line {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diff-add { color: var(--term-ok); }
+.diff-del { color: var(--term-danger); }
+.diff-ctx { color: var(--term-muted); }
+.diff-empty { padding: 6px 8px; font-size: 11px; color: var(--term-muted); }
+
+/* =====================================================================
  * 终端悬浮球（TASK-FIX17-L2，用户问题清单第 2 条）
  *
  * 一条铁律：**只允许追加**，不许改上面任何一行。本段的选择器以

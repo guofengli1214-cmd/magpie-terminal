@@ -105,6 +105,13 @@ html, body {
   visibility: visible;
 }
 
+/* 0.4.0 需求 9：抽屉的滑入/滑出作用在抽屉根节点上，而卡片放大层是它的绝对定位子元素
+   （position:absolute; inset:0），会跟着抽屉一起平移。抽屉收起时那一层停在屏幕右侧
+   看不见的位置、还带 backdrop-filter —— 靠这条把放大层收掉，保证「抽屉一关它就没了」。 */
+[data-role="app"][data-ai-open="false"] [data-role="agent-card-zoom"] {
+  display: none;
+}
+
 [data-role="tabbar"] {
   flex: 0 0 auto;
   height: var(--term-tabbar-height);

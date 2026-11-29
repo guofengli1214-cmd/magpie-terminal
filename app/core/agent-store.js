@@ -87,6 +87,7 @@ function cloneTurn(turn) {
     summary: turn.summary,
     reasoning: turn.reasoning,
     streamText: turn.streamText,
+    resumedSteps: turn.resumedSteps,
     steps: turn.steps.map((step) => ({ ...step })),
   };
 }
@@ -281,6 +282,8 @@ export default function createAgentStore() {
       summary: "",
       reasoning: "",
       streamText: "",
+      // 0.4.0 需求 6：agent.state 只给「已经跑了 N 步」，不伪造步骤节点。
+      resumedSteps: 0,
       steps: [],
     };
     session.turns.push(turn);
@@ -438,7 +441,10 @@ export default function createAgentStore() {
         rounds.get(round).steps.push({
           stepId: step.stepId,
           index: rounds.get(round).steps.length + 1,
-          kind: "command",
+          // 0.4.0 需求 10：重开抽屉时历史里的编辑类步骤（含 diff）不许丢。
+          kind: step.kind === "note" ? "note" : step.kind === "edit" ? "edit" : "command",
+          ...(typeof step.editPath === "string" && step.editPath ? { editPath: step.editPath } : {}),
+          ...(step.diff && typeof step.diff === "object" ? { diff: step.diff } : {}),
           status: pickStepStatus(step.status),
           command: typeof step.command === "string" ? step.command : "",
           why: "",
@@ -526,6 +532,61 @@ export default function createAgentStore() {
       return { adopted: true, newTask: startingNewTask };
     },
 
+    /**
+     * agent.state：重连后接管一个**已经在跑**的任务（0.4.0 需求 6）。
+     *
+     * 与 onStart 的区别（这条是硬要求，改的人先读三遍）：
+     * - 不新建 turn：这一轮已经在服务端跑着了，本地可能已经有它的步骤（短暂抖动），
+     *   也可能一条都没有（刷新过页面）——后者只补一轮，不补两条。
+     * - 不覆盖已有 requestId 之外的东西：本地若已有一个也在跑的任务（不同 requestId），
+     *   说明这两条是并发的两个任务，接管快照属于别的任务，丢弃。
+     * - pendingApprovals 逐条走 onApproval，让确认卡沿用同一条去重路径。
+     *
+     * @param {object} frame agent.state 帧
+     * @returns {{adopted: boolean, reason: string}}
+     */
+    onState(frame) {
+      if (!frame || typeof frame !== "object") return { adopted: false, reason: "bad-frame" };
+      const frameSessionId = pickString(frame.sessionId);
+      const session = frameSessionId && sessions.has(frameSessionId)
+        ? sessions.get(frameSessionId)
+        : currentSession();
+      if (!session) return { adopted: false, reason: "no-session" };
+      const requestId = pickString(frame.requestId);
+      // 本地正在跑另一个任务 → 这份快照不属于我，丢弃（绝不打断本地已有的那一轮）。
+      if (session.requestId && requestId && session.requestId !== requestId && hasActiveTask()) {
+        return { adopted: false, reason: "other-task" };
+      }
+      if (requestId) session.requestId = requestId;
+      const taskId = pickString(frame.taskId);
+      if (taskId) session.taskId = taskId;
+      const round = Number.isFinite(Number(frame.round)) ? Number(frame.round) : 0;
+      let turn = lastTurn(session);
+      if (!turn || (round > 0 && turn.round !== round && turn.summary)) {
+        // 刷新过页面：本地一条都没有 → 补一轮空的，让后续 agent.step 有地方落。
+        turn = newTurn(session, round > 0 ? round : session.turns.length + 1, "");
+      } else if (round > 0 && turn.round !== round && turn.steps.length === 0) {
+        // 本地那一轮是空的占位（刷新后补的），对齐到服务端的轮次号。
+        turn.round = round;
+      }
+      const streaming = typeof frame.streaming === "string" ? frame.streaming : "";
+      if (streaming) turn.streamText = streaming;
+      const stepCount = Number(frame.steps);
+      if (Number.isFinite(stepCount) && stepCount > 0) {
+        // 只用来对齐「已经跑了 N 步」，不伪造步骤节点（真实步骤由后续 agent.step 帧补齐，
+        // 服务端的 state 里没有逐条步骤内容）。
+        turn.resumedSteps = stepCount;
+      }
+      session.status = frame.status === "awaiting" ? "awaiting" : "running";
+      session.error = null;
+      const approvals = Array.isArray(frame.pendingApprovals) ? frame.pendingApprovals : [];
+      for (const approval of approvals) {
+        if (approval && typeof approval === "object") this.onApproval(approval);
+      }
+      notify();
+      return { adopted: true, reason: "ok" };
+    },
+
     /** agent.step：按 stepId upsert 到当前轮（别的任务的帧直接丢弃）。 */
     onStep(frame) {
       if (!frame || typeof frame.stepId !== "string") return null;
@@ -544,7 +605,9 @@ export default function createAgentStore() {
       const patch = {
         stepId: frame.stepId,
         index: Number.isFinite(Number(frame.index)) ? Number(frame.index) : turn.steps.length + 1,
-        kind: frame.kind === "note" ? "note" : "command",
+        kind: frame.kind === "note" ? "note" : frame.kind === "edit" ? "edit" : "command",
+        ...(typeof frame.editPath === "string" && frame.editPath ? { editPath: frame.editPath } : {}),
+        ...(frame.diff && typeof frame.diff === "object" ? { diff: frame.diff } : {}),
         status: pickStepStatus(frame.status),
         command: typeof frame.command === "string" ? frame.command : "",
         why: typeof frame.why === "string" ? frame.why : "",

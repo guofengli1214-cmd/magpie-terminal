@@ -49,6 +49,9 @@ let health = null;
 let lastAttachedId = null;
 // 重连时已发过 pty.attach、还在等 session.resumed / SESSION_GONE 的 id。
 const resumePendingIds = new Set();
+// 重连时已发过 agent.attach、还在等 agent.state 的 AI 会话 id（0.4.0 需求 6：
+// AI 任务与 socket 解耦，重连后要把在跑任务的输出流接管回来，别重复发）。
+const resumePendingAgentAttach = new Set();
 let aiDrawer = null;
 let toastStack = null;
 let settingsPanel = null;
@@ -500,6 +503,17 @@ function dispatchFrame(frame) {
       arriveAiResult();
       return;
     }
+    case "agent.state": {
+      // 0.4.0 需求 6：重连后服务端回的接管快照（F2 卡 §3.1 agent.state）。
+      // 它不是新一轮任务，只是「手上这个任务还在跑」的事实，所以走 store 的续接方法，
+      // 不许当成 agent.start（那会凭空开一轮）。
+      if (aiDrawer) aiDrawer.notifyAgentFrame();
+      const aiSessionId = frame && typeof frame.sessionId === "string" ? frame.sessionId : "";
+      if (aiSessionId) resumePendingAgentAttach.delete(aiSessionId);
+      if (typeof frame.requestId === "string" && frame.requestId) clearPendingAgentRequest(frame);
+      agentStore.onState(frame);
+      return;
+    }
     case "agent.start": {
       if (aiDrawer) aiDrawer.notifyAgentFrame();
       clearPendingAgentRequest(frame);
@@ -548,6 +562,11 @@ function dispatchFrame(frame) {
       return;
     }
     case "agent.error": {
+      // 0.4.0 需求 6：agent.attach 撞上「任务已经跑完了」是正常情况（重连与收尾的赛跑），
+      // 服务端用 requestId:"" 标记它不是任何一个 agent.run 的失败 —— 静默丢弃。
+      if (frame && frame.code === "TASK_NOT_FOUND" && !frame.requestId) {
+        return;
+      }
       if (aiDrawer) aiDrawer.notifyAgentFrame();
       clearPendingAgentRequest(frame);
       const result = agentStore.onError(frame);
@@ -600,6 +619,15 @@ function handleWsStatus(status) {
       const sent = wsClient.send({ type: "pty.attach", id: session.id });
       if (!sent) resumePendingIds.delete(session.id);
     }
+
+    // 0.4.0 需求 6：AI 任务与 socket 解耦（服务端 F2），重连后要把输出流接管回来。
+    // 只认**当前会话**的已落盘 id：草稿（draft:）服务端不认识，别发。
+    const aiSessionId = agentStore.currentServerSessionId();
+    if (aiSessionId && !resumePendingAgentAttach.has(aiSessionId)) {
+      resumePendingAgentAttach.add(aiSessionId);
+      const sent = wsClient.send({ type: "agent.attach", aiSessionId });
+      if (!sent) resumePendingAgentAttach.delete(aiSessionId);
+    }
     return;
   }
   if (status.state === "connecting") {
@@ -610,6 +638,7 @@ function handleWsStatus(status) {
   if (status.staleToken === true) store.setStaleToken(true);
   // 断线：清掉 pending 标记，下次 open 时重新 attach。
   resumePendingIds.clear();
+  resumePendingAgentAttach.clear();
   store.setConnection("closed");
 }
 
@@ -877,6 +906,9 @@ function askAgent(payload, { openDrawer: shouldOpenDrawer = true } = {}) {
     return "send-failed";
   }
   pendingAgentRequestId = requestId;
+  // 0.4.0 需求 6：send 在断线时会把这个帧排进 outbox 并返回 true（见 ws-client 的
+  // QUEUEABLE_FRAME_TYPES），所以下面 beginRun 可能先于服务端收到请求，本地短暂
+  // 显示 running 是预期行为；如果一直连不上，状态栏的重连提示会盖住它。
   // 有活动任务时 beginRun 只记下这次请求、不清当前状态（等 agent.start 再切）。
   const begun = agentStore.beginRun({ requestId, question });
   if (begun && begun.adopted === false) {

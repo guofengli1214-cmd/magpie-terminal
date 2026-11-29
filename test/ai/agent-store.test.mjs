@@ -389,3 +389,80 @@ test("0.4.0 需求8：该终端没有已落会话时给草稿（下一条消息�
   assert.equal(key, draftKey("pty-a"));
   assert.equal(store.currentServerSessionId(), null);
 });
+
+/* ------------------------------------------- 0.4.0 需求 6：agent.state 接管 */
+
+test("需求6：onState 在本地没有会话内容时补一轮，并把 status 置 running", () => {
+  const { store } = makeStore();
+  local(store, "pty-a");
+  // 刷新过页面：本地一条都没有。
+  assert.equal(store.getSnapshot().turns.length, 0);
+
+  const result = store.onState({
+    sessionId: null,
+    requestId: "r-resume",
+    taskId: "t-resume",
+    round: 3,
+    status: "running",
+    steps: 5,
+    streaming: "我正在看目录…",
+    pendingApprovals: [],
+  });
+  assert.deepEqual(result, { adopted: true, reason: "ok" });
+
+  const snapshot = store.getSnapshot();
+  assert.equal(snapshot.status, "running", "接管回来的任务必须显示成「还在跑」");
+  assert.equal(snapshot.requestId, "r-resume");
+  assert.equal(snapshot.taskId, "t-resume");
+  assert.equal(snapshot.turns.length, 1, "只补一轮，不许补两条");
+  const turn = snapshot.turns[0];
+  assert.equal(turn.round, 3, "轮次号对齐服务端");
+  assert.equal(turn.summary, "", "补的是空轮（总结由后续 agent.done 写）");
+  assert.equal(turn.resumedSteps, 5, "只记「已经跑了 N 步」，不伪造步骤节点");
+  assert.equal(turn.steps.length, 0, "服务端的 state 里没有逐条步骤内容");
+  assert.equal(turn.streamText, "我正在看目录…", "streaming 是已经流出来的文本，要接上");
+});
+
+test("需求6：onState 的 pendingApprovals 走 onApproval（同一 approvalId 只留一条）", () => {
+  const { store } = makeStore();
+  local(store, "pty-a");
+  const approval = {
+    approvalId: "ap-1",
+    stepId: "st-1",
+    round: 1,
+    command: "rm -rf build",
+    why: "清掉旧产物",
+    risk: "caution",
+  };
+  store.onState({ requestId: "r-1", round: 1, status: "awaiting", pendingApprovals: [approval] });
+  let snapshot = store.getSnapshot();
+  assert.equal(snapshot.status, "awaiting");
+  assert.equal(snapshot.sessionPending.length, 1);
+  assert.equal(snapshot.sessionPending[0].approvalId, "ap-1");
+
+  // 同一条审批再来一次（重连抖动 / 重复的 state 帧）：去重后仍然只有一条。
+  store.onState({ requestId: "r-1", round: 1, status: "awaiting", pendingApprovals: [approval] });
+  store.onApproval(approval);
+  snapshot = store.getSnapshot();
+  assert.equal(snapshot.sessionPending.length, 1, "同一 approvalId 只许留一条（走的是 onApproval 同一条去重路径）");
+  assert.equal(snapshot.sessionPending[0].command, "rm -rf build");
+});
+
+test('需求6：本地正在跑另一个任务时 onState 返回 {adopted:false, reason:"other-task"} 且不改状态', () => {
+  const { store } = makeStore();
+  local(store, "pty-a");
+  store.beginRun({ requestId: "r-local", question: "列一下目录" });
+  const before = store.getSnapshot();
+  assert.equal(before.status, "running");
+  assert.equal(before.requestId, "r-local");
+
+  const result = store.onState({ requestId: "r-other", round: 9, status: "awaiting", steps: 7 });
+  assert.deepEqual(result, { adopted: false, reason: "other-task" });
+
+  const after = store.getSnapshot();
+  assert.equal(after.status, "running", "绝不打折本地已有的那一轮");
+  assert.equal(after.requestId, "r-local");
+  assert.equal(after.turns.length, before.turns.length, "不许凭空多一轮");
+  assert.equal(after.turns[0].round, before.turns[0].round);
+  assert.equal(after.turns[0].resumedSteps, 0);
+});

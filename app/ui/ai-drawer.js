@@ -126,6 +126,45 @@ function formatDuration(ms) {
   return `${Math.round(seconds)}s`;
 }
 
+/**
+ * 把服务端 `diff` 对象画成行（0.4.0 需求 8/9）。
+ *
+ * 服务端 H 卡给的形状：`{hunks:[{op:"ctx"|"add"|"del", oldLine, newLine, text}], added, removed, truncated}`。
+ * **任何字段缺失都不许抛**：老服务端 / 老会话文件里没有这些字段，卡片必须照常显示。
+ */
+function buildDiffBlock(diff) {
+  const box = el("div", { "data-role": "agent-diff", className: "agent-diff" });
+  const hunks = diff && Array.isArray(diff.hunks) ? diff.hunks : [];
+  if (hunks.length === 0) {
+    box.appendChild(el("div", { className: "diff-empty" }, "这一处改动没有可显示的差异。"));
+    return box;
+  }
+  const head = el("div", { className: "diff-head" });
+  const added = Number(diff.added) || 0;
+  const removed = Number(diff.removed) || 0;
+  head.append(el("span", { className: "diff-add-count" }, `+${added}`), el("span", { className: "diff-del-count" }, `−${removed}`));
+  if (diff.truncated === true) head.append(el("span", { className: "diff-note" }, "（太长，已截断）"));
+  box.appendChild(head);
+  const pre = el("pre", { className: "diff-body" });
+  for (const hunk of hunks) {
+    if (!hunk || typeof hunk !== "object") continue;
+    const op = hunk.op === "add" ? "add" : hunk.op === "del" ? "del" : "ctx";
+    const sign = op === "add" ? "+" : op === "del" ? "-" : " ";
+    const text = typeof hunk.text === "string" ? hunk.text : "";
+    pre.appendChild(el("span", { className: `diff-line diff-${op}` }, `${sign} ${text}`));
+    pre.appendChild(document.createTextNode("\n"));
+  }
+  box.appendChild(pre);
+  return box;
+}
+
+/**
+ * 只为测试导出（`node --test` 里没有 jsdom，但 buildDiffBlock 是纯 DOM 构造 + 只读字段，
+ * 用一份最小 fake document 就能**真跑**「字段缺失不许抛」那条断言）。
+ * 浏览器运行时不使用这个导出。
+ */
+export { buildDiffBlock };
+
 export default function createAiDrawer(elements) {
   const host = elements.host;
   const agentStore = elements.agentStore;
@@ -182,6 +221,10 @@ export default function createAiDrawer(elements) {
   let sessionsSub = null;
   let ctxBar = null;
   let newButton = null;
+  /** 放大视图（0.4.0 需求 9）：点任意卡片右上角的「放大」把完整内容铺到抽屉中央。 */
+  let zoomLayer = null;
+  let zoomTitle = null;
+  let zoomBody = null;
 
   /* ---------------- 结构 ---------------- */
 
@@ -323,6 +366,62 @@ export default function createAiDrawer(elements) {
     composerBox.append(grow, input);
     composerEl.append(topbar, modelMenu, composerBox);
     host.appendChild(composerEl);
+
+    // 卡片放大层：挂在抽屉根节点 host 上（不是 document.body —— 抽屉一关它就会留在屏幕上）。
+    // 必须放在 buildShell 末尾：buildShell 开头 host.textContent = "" 会清掉一切。
+    zoomLayer = el("div", {
+      "data-role": "agent-card-zoom",
+      className: "card-zoom",
+      role: "dialog",
+      "aria-modal": "true",
+      hidden: "",
+    });
+    const zoomBox = el("div", { className: "card-zoom-box" });
+    const zoomHead = el("div", { className: "card-zoom-head" });
+    zoomTitle = el("span", { className: "card-zoom-title", "data-role": "card-zoom-title" }, "");
+    const zoomClose = el("button", { type: "button", className: "card-zoom-close", "aria-label": "关闭" }, "✕");
+    zoomClose.addEventListener("click", () => closeZoom());
+    zoomHead.append(zoomTitle, zoomClose);
+    zoomBody = el("div", { className: "card-zoom-body", "data-role": "card-zoom-body" });
+    zoomBox.append(zoomHead, zoomBody);
+    zoomLayer.appendChild(zoomBox);
+    zoomLayer.addEventListener("click", (event) => {
+      // 点遮罩关闭；点内容不关（用户要在里面滚动/选文字）。
+      if (event.target === zoomLayer) closeZoom();
+    });
+    host.appendChild(zoomLayer);
+  }
+
+  /* ---------------- 卡片放大（0.4.0 需求 9） ---------------- */
+
+  function openZoom(title, nodes) {
+    if (!zoomLayer) return;
+    zoomTitle.textContent = title;
+    zoomBody.textContent = "";
+    zoomBody.append(...nodes);
+    zoomLayer.removeAttribute("hidden");
+    zoomLayer.dataset.open = "true";
+    const focusTarget = zoomLayer.querySelector(".card-zoom-close");
+    // TASK-FIX17-D R1：抽屉里的任何 focus() 都必须 preventScroll，否则浏览器会把
+    // `.main` 横向滚出去（问题 7 的复发路径）。
+    if (focusTarget && typeof focusTarget.focus === "function") {
+      try {
+        focusTarget.focus({ preventScroll: true });
+      } catch {
+        // 老内核不认 options：焦点不是安全边界，忽略。
+      }
+    }
+  }
+
+  function closeZoom() {
+    if (!zoomLayer) return;
+    zoomLayer.setAttribute("hidden", "");
+    zoomLayer.dataset.open = "false";
+    zoomBody.textContent = "";
+  }
+
+  function isZoomOpen() {
+    return Boolean(zoomLayer && zoomLayer.dataset.open === "true");
   }
 
   /* ---------------- 上下文条 / 会话头 ---------------- */
@@ -945,6 +1044,28 @@ export default function createAiDrawer(elements) {
     return mark;
   }
 
+  /**
+   * 卡片右上角的「放大」按钮（0.4.0 需求 9）。
+   *
+   * 放大视图的内容由调用方给（`nodes` 是**已经建好的 DOM 节点**，不是字符串）：
+   * 这样命令、完整输出、diff 都能原样铺进去，且与卡片本身共享同一份数据源，
+   * 不会出现「卡片显示的和放大后看到的不一样」。
+   */
+  function buildZoomButton(label, nodes) {
+    const btn = el("button", {
+      type: "button",
+      className: "card-zoom-btn",
+      "data-role": "card-zoom-open",
+      title: "放大看完整内容",
+      "aria-label": "放大看完整内容",
+    }, "⤢");
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openZoom(label, nodes);
+    });
+    return btn;
+  }
+
   function buildApprovalCard(approval) {
     const card = el("div", {
       "data-role": "agent-approval",
@@ -1005,6 +1126,16 @@ export default function createAiDrawer(elements) {
     card.appendChild(actions);
     // 右下角角标（四态 + tooltip 两段）。
     card.appendChild(buildReviewMark(approval));
+    // 放大视图：命令全文 + 文件 + diff + 理由/影响/审阅判断（0.4.0 需求 9）。
+    const zoomNodes = [];
+    if (approval.command) zoomNodes.push(el("pre", { className: "zoom-cmd" }, approval.command));
+    if (approval.path) zoomNodes.push(el("div", { className: "zoom-path" }, `文件：${approval.path}`));
+    if (approval.diff) zoomNodes.push(buildDiffBlock(approval.diff));
+    if (approval.why) zoomNodes.push(el("div", { className: "zoom-why" }, approval.why));
+    if (approval.effect) zoomNodes.push(el("div", { className: "zoom-why" }, `${TIP_TITLE_EFFECT}：${approval.effect}`));
+    if (approval.confirmWhy) zoomNodes.push(el("div", { className: "zoom-why" }, `${TIP_TITLE_WHY}：${approval.confirmWhy}`));
+    if (approval.justification) zoomNodes.push(el("div", { className: "zoom-why" }, `审阅判断：${approval.justification}`));
+    card.appendChild(buildZoomButton(approval.path ? "改文件" : "要你确认的命令", zoomNodes));
     return card;
   }
 
@@ -1086,6 +1217,17 @@ export default function createAiDrawer(elements) {
       right.appendChild(el("span", { className: "tool-time" }, `退出 ${step.exitCode}`));
     }
     head.appendChild(right);
+    // 放大视图的内容：命令全文 + 完整输出 + 出错的 userText。
+    const zoomNodes = [];
+    if (step.command) zoomNodes.push(el("pre", { className: "zoom-cmd" }, step.command));
+    if (step.why) zoomNodes.push(el("div", { className: "zoom-why" }, step.why));
+    if (step.diff) zoomNodes.push(buildDiffBlock(step.diff));
+    if (step.output) zoomNodes.push(el("pre", { className: "zoom-out" }, step.output));
+    if (step.userText) zoomNodes.push(el("div", { className: "zoom-why" }, step.userText));
+    if (!step.command && !step.output && !step.userText) {
+      zoomNodes.push(el("div", { className: "zoom-empty" }, "这一步没有可展开的内容。"));
+    }
+    head.appendChild(buildZoomButton(step.kind === "edit" ? "改文件" : "命令", zoomNodes));
     stepEl.appendChild(head);
 
     if (step.command) {
@@ -1095,6 +1237,10 @@ export default function createAiDrawer(elements) {
     }
     if (step.why) {
       stepEl.appendChild(el("div", { className: "step-why" }, step.why));
+    }
+    // 服务端 H 卡会在编辑类步骤上带 diff；没有就不画（老服务端照旧）。
+    if (step.diff) {
+      stepEl.appendChild(buildDiffBlock(step.diff));
     }
     if (step.userText) {
       stepEl.appendChild(el("div", { className: "step-usertext" }, step.userText));
@@ -1271,6 +1417,15 @@ export default function createAiDrawer(elements) {
 
     if (turn.steps.length === 0 && snapshot.status === "running" && turnIndex === snapshot.turns.length - 1) {
       block.appendChild(el("div", { className: "agent-thinking" }, "正在想怎么做…"));
+    }
+
+    // 0.4.0 需求 6：重连接管回来的任务，本地还没有步骤节点（服务端的 agent.state
+    // 只给步数）。说一句实话，别让用户以为页面卡住了。
+    if (turn.resumedSteps > turn.steps.length && snapshot.status === "running") {
+      block.appendChild(
+        el("div", { className: "agent-thinking", "data-role": "agent-resumed" },
+          `已经跑了 ${turn.resumedSteps} 步，接着看下面的新进展…`),
+      );
     }
 
     for (let index = 0; index < turn.steps.length; index += 1) {
@@ -1657,6 +1812,16 @@ export default function createAiDrawer(elements) {
         },
         true,
       );
+
+      // 0.4.0 需求 9：放大视图的 Esc 关闭。单独一条监听、与上面两条菜单互不影响
+      // （放大层可以盖在时间线上，与模型/会话下拉无关）。
+      host.addEventListener("keydown", (event) => {
+        if (isZoomOpen() && event.key === "Escape") {
+          event.stopPropagation();
+          event.preventDefault();
+          closeZoom();
+        }
+      });
 
       attachComposerBehavior();
       restoreHeight();
