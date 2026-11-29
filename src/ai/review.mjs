@@ -15,6 +15,7 @@ import { generateText, tool, stepCountIs } from "ai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { z } from "zod";
 import { DEFAULT_MODEL, gatewayBaseUrl, resolveReasoningEffort } from "./gateway.mjs";
+import { createLongFetch } from "./long-fetch.mjs";
 
 /** 单次审阅的超时（PROTOCOL §5：60s；TASK-FIX17-J 由 8s 放宽）。 */
 export const REVIEW_TIMEOUT_MS = 60000;
@@ -73,6 +74,8 @@ function providerFor(baseUrl) {
     name: "magpie",
     baseURL: `${baseUrl}/v1`,
     apiKey: "magpie",
+    // 同 agent.mjs：内置 fetch 的 300 秒 bodyTimeout 会把审阅请求也掐断（§6.9）。
+    fetch: createLongFetch(),
   });
   return cachedProvider;
 }

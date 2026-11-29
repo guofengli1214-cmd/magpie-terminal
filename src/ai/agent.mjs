@@ -28,6 +28,7 @@
 import crypto from "node:crypto";
 import { streamText, tool, stepCountIs } from "ai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { createLongFetch } from "./long-fetch.mjs";
 import { z } from "zod";
 import { DEFAULT_MODEL, gatewayBaseUrl, resolveReasoningEffort } from "./gateway.mjs";
 import { judge } from "./judge.mjs";
@@ -114,6 +115,9 @@ function providerFor(baseUrl) {
     name: "magpie",
     baseURL: `${baseUrl}/v1`,
     apiKey: "magpie",
+    // 必须用自造的 fetch：内置 fetch 的 undici bodyTimeout 默认 300 秒，
+    // AI 跑长命令时 SSE 流静止超过 300 秒就会被掐断（PROTOCOL-AGENT.md §6.9）。
+    fetch: createLongFetch(),
   });
   return cachedProvider;
 }

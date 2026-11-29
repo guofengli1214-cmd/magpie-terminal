@@ -683,6 +683,33 @@ steps: [{
 
 ---
 
+## 6.9 长任务为什么会断
+
+Node 内置 `fetch`（undici 实现）对 **响应体两次数据块之间的最大间隔** 有硬编码默认值
+`bodyTimeout = 300_000 ms`——它算的不是请求总时长，而是「两次 body 之间最多能静默多久」。
+AI 在终端里跑一条长命令时，整个 SSE 流是静止的：一旦静默超过 300 秒，连接被 undici 自己
+掐断，报 `TypeError: terminated` + `cause.code = UND_ERR_BODY_TIMEOUT`，用户看到的就是
+「任务跑到一半断了」。放宽 `MAX_STEPS` / 命令超时 / 静默阈值都治不了它——断的是 HTTP 连接本身。
+
+修法：`src/ai/long-fetch.mjs` 用 `node:http` / `node:https` 自造一个签名等于
+`typeof globalThis.fetch` 的 fetch，不设任何 socket / body 空闲超时（`req.setTimeout(0)`），
+返回包着 `ReadableStream` 的标准 `Response`；`src/ai/agent.mjs` 与 `src/ai/review.mjs` 两处
+`providerFor()` 都把 `fetch: createLongFetch()` 传给 `createOpenAICompatible`。
+非字符串 body / 非 http(s) 协议 / 认不出的 input 一律转回原生 fetch。
+
+实测证据（`.dispatch/0.4.0/probe-fetch-timeout.mjs`，服务器发完 SSE 头后静默 380 秒）：
+
+```
+[server] 306.7s client connection closed (elapsed 306.7s)
+[test] 306.7s FETCH FAILED after 306.7s
+[test] name=TypeError code=undefined
+[test] message=terminated
+[test] cause=UND_ERR_BODY_TIMEOUT
+[test] VERDICT: 300 秒断点，与 undici bodyTimeout 默认值吻合 —— 根因确认
+```
+
+---
+
 ## 7. 前端状态模型（`app/core/agent-store.js` 新增）
 
 ```js
