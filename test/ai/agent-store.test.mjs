@@ -508,3 +508,206 @@ test("需求10：onStep 透传 review；后续帧没带 review 时不覆盖已�
   assert.equal(step.status, "done", "状态要跟着最新帧走");
   assert.deepEqual(step.review, review, "没带 review 的后续帧不许把已有结论抹成 undefined/null");
 });
+
+// ---------------------------------------------------------------- 0.4.0 b10fix 缺陷 1
+//
+// 触发链（真实，不是构造）：用户切到另一个终端标签再切回来
+//   → app.js 的 store 订阅发现 activeId 变了 → focusTerminalSession()
+//   → restoreSessionIfNeeded(bound.id)（restoredSessionIds 只在本页面生命周期内去重，
+//     本次运行中新建的会话永远不在集合里）
+//   → GET /api/ai/sessions/:id → agentStore.restoreSession(id, data)
+//
+// 磁盘上只有已经落盘的步骤，正在跑的那一步还没写完。以前这里无条件
+// `session.turns = [...磁盘...]` + 按磁盘重算 status，于是：正在执行的步骤消失、
+// status 变 done、agentBusy 变 false（悬浮球从「停止」变回「发送」，用户再发一条被服务端 BUSY 拒）。
+//
+// 本用例直接移植自 .dispatch/0.4.0/verify/probe-restore-race.mjs 的 5 条断言。
+
+test("缺陷1：restoreSession 撞上正在跑的任务时不得覆盖实时现场（5 条断言）", () => {
+  const store = createAgentStore();
+  store.setSessionsList([
+    { id: "S1", terminalId: "t1", title: "清构建产物", updatedAt: 1, messageCount: 2, status: "open" },
+  ]);
+  store.focusTerminal("t1", { shell: "bash" });
+  store.selectSession("S1");
+  store.beginRun({ requestId: "r1", question: "清一下构建产物" });
+  // 第 1 步已经跑完（落盘了），第 2 步正在跑（还没落盘）
+  store.onStep({
+    stepId: "s1",
+    requestId: "r1",
+    index: 1,
+    status: "done",
+    command: "ls build",
+    why: "先看看构建目录里有什么",
+    output: "a.js b.js",
+    exitCode: 0,
+    review: { decision: "auto", reason: "只读命令" },
+  });
+  store.onStep({
+    stepId: "s2",
+    requestId: "r1",
+    index: 2,
+    status: "running",
+    command: "rm -rf build",
+    why: "删掉旧的构建产物",
+    review: { decision: "confirm", reason: "会删文件" },
+  });
+
+  const before = store.getSnapshot();
+  assert.equal(before.status, "running", "前置条件：任务正在跑");
+
+  // 磁盘上只有第 1 步（第 2 步还没落盘）
+  store.restoreSession("S1", {
+    id: "S1",
+    terminalId: "t1",
+    status: "open",
+    messages: [
+      { role: "user", text: "清一下构建产物", round: 1 },
+      { role: "assistant", text: "", round: 1 },
+    ],
+    steps: [
+      {
+        stepId: "s1",
+        command: "ls build",
+        status: "done",
+        output: "…（已截断）",
+        round: 1,
+        review: { decision: "auto", reason: "只读命令" },
+      },
+    ],
+  });
+
+  const after = store.getSnapshot();
+  // 1. 任务仍在跑时 status 不许被判成 done
+  assert.notEqual(after.status, "done", `before=${before.status} after=${after.status}：不许按磁盘算状态`);
+  assert.equal(after.status, "running", "status 要保持内存值");
+  // 2. 正在执行的步骤（s2）不许从时间线里消失
+  assert.ok(
+    after.steps.some((s) => s.stepId === "s2"),
+    `after=[${after.steps.map((s) => s.stepId).join(",")}]：正在跑的步骤不许消失`,
+  );
+  // 3. 已执行步骤的 why 不许被抹成空串
+  const s1 = after.steps.find((s) => s.stepId === "s1");
+  assert.equal(s1.why, "先看看构建目录里有什么", "「为什么跑这条」不许被抹成空串");
+  // 4. 已执行步骤的 exitCode 不许被抹成 null
+  assert.equal(s1.exitCode, 0, "exitCode 不许被抹成 null");
+  // 5. 任务仍在跑时 agentBusy 必须为 true（否则用户会再发一条，服务端回 BUSY）
+  const busy = after.status === "running" || after.status === "awaiting";
+  assert.equal(busy, true, "任务仍在跑时 agentBusy 必须为 true（悬浮球显示「停止」）");
+  // 顺带：磁盘那份的旧 output 不许盖掉内存里更完整的输出。
+  assert.equal(s1.output, "a.js b.js", "内存的 output 更新，不许被磁盘的截断版本覆盖");
+});
+
+test("缺陷1：awaiting（等确认）同样是「在跑」，合并后 status 不变", () => {
+  const store = createAgentStore();
+  store.setSessionsList([{ id: "S2", terminalId: "t2", title: "删目录", updatedAt: 1, messageCount: 1 }]);
+  store.focusTerminal("t2", { shell: "bash" });
+  store.selectSession("S2");
+  store.beginRun({ requestId: "r2", question: "删掉旧目录" });
+  store.onApproval({
+    approvalId: "a1",
+    requestId: "r2",
+    sessionId: "S2",
+    stepId: "x1",
+    command: "rm -rf old",
+    why: "用户要求删掉",
+    risk: "danger",
+  });
+  assert.equal(store.getSnapshot().status, "awaiting");
+
+  store.restoreSession("S2", {
+    id: "S2",
+    terminalId: "t2",
+    status: "open",
+    messages: [{ role: "user", text: "删掉旧目录", round: 1 }],
+    steps: [],
+  });
+  const after = store.getSnapshot();
+  assert.equal(after.status, "awaiting", "等确认时切标签回来，status 不许按磁盘判成 done");
+  assert.equal(after.pendingApprovals.length, 1, "待确认列表不许被清空");
+  // 注意：onApproval 只往 pendingApprovals 里插卡片，本身不造时间线节点
+  // （时间线节点来自 agent.step 帧）。所以这里断言的是「restore 不许把列表清掉」，
+  // 而不是凭空要求一个 step。
+});
+
+test("缺陷1：磁盘有、内存没有的轮次与步骤被补回来（刷新后补历史）", () => {
+  const store = createAgentStore();
+  store.setSessionsList([{ id: "S3", terminalId: "t3", title: "两轮", updatedAt: 1, messageCount: 2 }]);
+  store.focusTerminal("t3", { shell: "bash" });
+  store.selectSession("S3");
+  // 内存现场：新一轮（服务端轮次号 2），第 1 轮只在磁盘上有（刷新过）。
+  // onState 是「本地那一轮还是空占位」的标准对齐路径。
+  store.beginRun({ requestId: "r3", question: "第二问" });
+  store.onState({ requestId: "r3", sessionId: "S3", round: 2, status: "running", steps: 1 });
+  store.onStep({ stepId: "live1", requestId: "r3", index: 1, status: "running", command: "df -h", why: "看磁盘" });
+
+  store.restoreSession("S3", {
+    id: "S3",
+    terminalId: "t3",
+    status: "open",
+    messages: [
+      { role: "user", text: "第一问", round: 1 },
+      { role: "assistant", text: "第一答", round: 1 },
+    ],
+    steps: [
+      // 第 1 轮的历史步骤（磁盘有、内存没有）
+      { stepId: "old1", command: "ls", status: "done", output: "a.txt", round: 1, why: "先看看", exitCode: 0 },
+      { stepId: "live1", command: "df -h", status: "done", output: "12% used", round: 1, why: "磁盘占用", exitCode: 0 },
+    ],
+  });
+
+  const snapshot = store.getSnapshot();
+  assert.equal(snapshot.status, "running", "仍在跑 → status 保持内存值");
+  // 磁盘里第 1 轮（内存没有）→ 补一轮，问题与总结都要带上。
+  const first = snapshot.turns.find((turn) => turn.round === 1);
+  assert.ok(first, `磁盘里第 1 轮要被补出来，实际 rounds=[${snapshot.turns.map((t) => t.round)}]`);
+  assert.equal(first.question, "第一问", "补轮次时不能丢问题");
+  assert.equal(first.summary, "第一答");
+  assert.ok(first.steps.some((step) => step.stepId === "old1"), "历史步骤按 round 落到第 1 轮");
+  assert.equal(snapshot.turns.length, 2, "不许凭空多出轮次");
+  const live = snapshot.steps.find((step) => step.stepId === "live1");
+  // 返工卡的规则：**只补磁盘有、内存没有的字段**，不覆盖内存已有的
+  // status / why / exitCode / output（磁盘那份可能是旧的）。
+  assert.equal(live.status, "running", "内存里正在跑的步骤不许被磁盘的旧状态改掉");
+  assert.equal(live.why, "看磁盘", "内存已有的 why 优先，不许被磁盘的旧值覆盖");
+  // 内存里还没有的字段（exitCode / output 为空 / null）可以按磁盘补齐 ——
+  // 这正是「合并补齐」与「重建」的区别所在。
+  assert.equal(live.exitCode, 0, "内存没有的 exitCode 从磁盘补回来");
+  assert.equal(live.output, "12% used", "内存没有的 output 从磁盘补回来");
+});
+
+test("缺陷1：没在跑的会话仍然整条重建（并把 why / exitCode / durationMs 读回来）", () => {
+  const store = createAgentStore();
+  // 真实路径：会话列表里已有 S4 绑在 t4 上 → focusTerminal 把当前会话切到 S4 →
+  // restoreSessionIfNeeded(S4) 拉全文回来。内存里这时是空的（第一次恢复）。
+  store.setSessionsList([{ id: "S4", terminalId: "t4", title: "看看磁盘", updatedAt: 1, messageCount: 1 }]);
+  store.focusTerminal("t4", { shell: "bash" });
+  assert.equal(store.getSnapshot().currentSessionId, "S4");
+  store.restoreSession("S4", {
+    id: "S4",
+    terminalId: "t4",
+    status: "open",
+    messages: [{ role: "user", text: "看看磁盘", round: 1 }],
+    steps: [
+      {
+        stepId: "h1",
+        command: "df -h",
+        status: "done",
+        output: "/dev/sda1 71%",
+        round: 1,
+        why: "看根分区占用",
+        exitCode: 0,
+        durationMs: 128,
+        review: { decision: "auto", reason: "只读命令" },
+      },
+    ],
+  });
+  const snapshot = store.getSnapshot();
+  // 内存里是空的（第一次恢复）→ 走整条重建，status 按磁盘算。
+  assert.equal(snapshot.status, "done", "没在跑的会话按磁盘整条重建（与以前一致）");
+  assert.equal(snapshot.steps.length, 1);
+  assert.equal(snapshot.steps[0].why, "看根分区占用", "缺陷2：why 要从磁盘读回来，不许写死空串");
+  assert.equal(snapshot.steps[0].exitCode, 0, "缺陷2：exitCode 要读磁盘值");
+  assert.equal(snapshot.steps[0].durationMs, 128, "缺陷2：durationMs 要读磁盘值");
+  assert.equal(snapshot.steps[0].review.reason, "只读命令", "review 照旧透传");
+});

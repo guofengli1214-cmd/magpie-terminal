@@ -53,21 +53,34 @@ function bodyOf(source, startMarker, endMarker) {
 
 /* ---------------------------------------------------- 1. 保留：store 透传 review */
 
+// 0.4.0 b10fix 缺陷 1（返工卡强制要求）：restoreSession 拆成两条路 ——
+//   * 内存里没在跑（idle/done/stopped/error 或第一次恢复）→ 整条重建，review 仍要在 steps 映射里透传；
+//   * 内存里正在跑 → 只合并补齐（mergeLiveSession），不许按磁盘重建。
+// 所以断言从「restoreSession 函数体里有且只有一行 step.review」改成「两条路都接得住 review」。
+// 冲突原文（原断言）：
+//   assert.equal(restoreLines.length, 1, "step.review 只该在 steps 映射里占一行");
+// 冲突原因：重建那条路搬进了 `stepFromDisk(step)` 这个小函数（返工卡要求「给合并逻辑写一个内部小函数，
+// 别把 restoreSession 写成 200 行」），函数体里已经不可能再有 steps 映射那一行。
 test("需求10：restoreSession 把 step.review 接回历史步骤（重开抽屉不许是空白）", () => {
   const restore = bodyOf(
     STORE_CODE,
     "restoreSession(id, full) {",
-    "currentSessionId = key;",
+    "beginRun({ requestId, question }) {",
   );
-  assert.ok(restore.includes("step.review"), "restoreSession 必须读 step.review");
+  assert.ok(restore.includes("stepFromDisk"), "重建那条路必须走 stepFromDisk 统一建 step");
+  assert.ok(restore.includes("mergeLiveSession"), "正在跑的那条路必须走 mergeLiveSession 合并补齐");
+  // review / diff / editPath 的透传仍然只能有一处（避免两条路各写一遍、日后一改一漏）。
+  const disk = bodyOf(STORE_CODE, "function stepFromDisk(step) {", "function mergeLiveSession(");
   assert.match(
-    restore,
+    disk,
     /\.\.\.\(step\.review && typeof step\.review === "object" \? \{ review: step\.review \} : \{\}\)/,
-    "必须把 review 原样透传进重建的 step（与 kind / editPath / diff 同一种写法）",
+    "必须把 review 原样透传进 step（与 kind / editPath / diff 同一种写法）",
   );
-  // 只在 steps 映射里加一行，别的地方不许动。
-  const restoreLines = restore.split("\n").filter((line) => line.includes("step.review"));
-  assert.equal(restoreLines.length, 1, "step.review 只该在 steps 映射里占一行");
+  assert.equal(
+    STORE_CODE.split("step.review && typeof step.review === \"object\"").length - 1,
+    1,
+    "step.review 的透传只该有一处（stepFromDisk），实时帧那处走的是 frame.review",
+  );
 });
 
 test("需求10：onStep（实时帧）也透传 review —— 服务端每处 agent.step 都带它", () => {
@@ -279,4 +292,39 @@ test("需求10：有审阅的卡片不被 overflow:hidden 裁掉角标说明（�
     /\.\.\.\(step\.review \? \{ "data-has-review": "true" \} : \{\}\)/,
     "data-has-review 只在有 review 时挂（老会话布局一个像素不变）",
   );
+});
+
+/* ---------------------------------------------------- 6. b10fix 缺陷 3：端到端一句 */
+
+// 缺陷 3 的链路要一路走通：agent.mjs 的 edit 路径写 review.forcedBy = "autoRest"
+// → 落盘 review 带 forcedBy → restoreSession 透传 → 抽屉 reviewHeadline 说对你的授权。
+// 这里钉的是最后那一跳：给定服务端真正会给出的输入，文案必须是「按你的…」而不是
+// 「AI 自己放行了：用户已选择剩下的都自动执行」（后者自相矛盾）。
+test("b10fix：edit 路径 autoRest 的 review 一路到文案 —— 说成「按你的」而不是「AI 自己放行」", async () => {
+  const { reviewHeadline, reviewDecisionText } = await import("../../app/ui/ai-drawer.js");
+  const review = { decision: "auto", reason: "用户已选择剩下的都自动执行", forcedBy: "autoRest", tier: "edit-auto" };
+  assert.equal(
+    reviewHeadline(review),
+    "按你的「剩下的都自动执行」，放行了这一条",
+    "带 forcedBy=autoRest 时必须说成用户自己的授权范围",
+  );
+  assert.equal(
+    reviewHeadline(review).includes("AI 自己放行"),
+    false,
+    "带 forcedBy=autoRest 时不许说是 AI 自己放行的（那是用户点过的授权）",
+  );
+  assert.match(reviewDecisionText(review), /属于「剩下的都自动执行」的范围/, "放大层也要说清属于那个授权范围");
+
+  // 反证：同样的 reason 但**没有** forcedBy（就是缺陷 3 的旧行为）会掉进错误分支 ——
+  // 这条断言是缺陷 3 的「回归探针」，agent.mjs 里少了那一行它就会在这里说错话。
+  assert.equal(
+    reviewHeadline({ decision: "auto", reason: "用户已选择剩下的都自动执行" }),
+    "AI 自己放行了：用户已选择剩下的都自动执行",
+    "缺 forcedBy 时会说成 AI 自己放行（这正是缺陷 3 的症状，agent.mjs 必须写 forcedBy）",
+  );
+
+  // 结构约束：edit 路径那段必须写 forcedBy（与命令路径的 reviewRecord.forcedBy 各一处）。
+  const agentJs = await read("src/ai/agent.mjs");
+  const hits = agentJs.split("\n").filter((line) => line.includes('forcedBy = "autoRest"')).length;
+  assert.equal(hits, 2, `agent.mjs 里 forcedBy = "autoRest" 必须出现 2 次（命令路径 + edit 路径），实际 ${hits}`);
 });

@@ -294,6 +294,113 @@ export default function createAgentStore() {
     return session && session.turns.length > 0 ? session.turns[session.turns.length - 1] : null;
   }
 
+  function roundOf(value) {
+    return Number.isFinite(value) && value > 0 ? value : 1;
+  }
+
+  /**
+   * 内存里这一条会话是不是**正在跑**（0.4.0 b10fix 缺陷 1）。
+   *
+   * 切终端标签回来会触发 restoreSession（app.js: focusTerminalSession → restoreSessionIfNeeded），
+   * 而磁盘上只有已经落盘的步骤。若这里判错，正在跑的那一步会从时间线里消失、
+   * status 被判成 done、agentBusy 变 false（悬浮球从「停止」变回「发送」，
+   * 用户再发一条会被服务端 BUSY 拒）。
+   */
+  function isLiveSession(session) {
+    if (!session) return false;
+    if (session.status === "running" || session.status === "awaiting") return true;
+    // 状态被误置但 requestId 还在、又没到终态：同样算在跑。
+    if (typeof session.requestId === "string" && session.requestId.length > 0) {
+      if (session.status === "done" || session.status === "stopped" || session.status === "error") return false;
+      // 内存里还有 running/awaiting/pending 的步骤 → 一定在跑（否则没人会再收尾它们）。
+      const unfinished = session.turns.some((turn) =>
+        turn.steps.some((step) => step.status === "running" || step.status === "awaiting" || step.status === "pending"),
+      );
+      return unfinished;
+    }
+    return false;
+  }
+
+  /** 合并时只补内存没有的字段：内存那份更新（磁盘那份可能是旧的）。status 一律不动。 */
+  function fillMissingStepFields(target, disk) {
+    if (!target.command && disk.command) target.command = disk.command;
+    if (!target.why && disk.why) target.why = disk.why;
+    if (!target.output && disk.output) target.output = disk.output;
+    if (target.exitCode === null || target.exitCode === undefined) {
+      if (disk.exitCode !== null && disk.exitCode !== undefined) target.exitCode = disk.exitCode;
+    }
+    if (target.durationMs === null || target.durationMs === undefined) {
+      if (disk.durationMs !== null && disk.durationMs !== undefined) target.durationMs = disk.durationMs;
+    }
+    if (!target.editPath && disk.editPath) target.editPath = disk.editPath;
+    if (!target.diff && disk.diff) target.diff = disk.diff;
+    if (!target.review && disk.review) target.review = disk.review;
+    if (!target.userText && disk.userText) target.userText = disk.userText;
+    if (target.kind !== "note" && target.kind !== "edit" && disk.kind !== "command") target.kind = disk.kind;
+  }
+
+  /** 磁盘 step → 内存 step 形状（index 由调用方按落位处补）。 */
+  function stepFromDisk(step) {
+    return {
+      stepId: step.stepId,
+      index: 1,
+      kind: step.kind === "note" ? "note" : step.kind === "edit" ? "edit" : "command",
+      ...(typeof step.editPath === "string" && step.editPath ? { editPath: step.editPath } : {}),
+      ...(step.diff && typeof step.diff === "object" ? { diff: step.diff } : {}),
+      ...(step.review && typeof step.review === "object" ? { review: step.review } : {}),
+      status: pickStepStatus(step.status),
+      command: typeof step.command === "string" ? step.command : "",
+      // 0.4.0 b10fix 缺陷 2：这三样以前写死成 "" / null，历史步骤的「为什么跑这条」
+      // 与「命令成功了吗」就永久丢了。磁盘没有（旧文件）才回落空值。
+      why: typeof step.why === "string" ? step.why : "",
+      output: typeof step.output === "string" ? step.output : "",
+      exitCode: Number.isFinite(step.exitCode) ? step.exitCode : null,
+      durationMs: Number.isFinite(step.durationMs) ? step.durationMs : null,
+      userText: "",
+    };
+  }
+
+  /**
+   * 正在跑的会话被 restore 时走这里：**只合并补齐，不重建**（0.4.0 b10fix 缺陷 1）。
+   *
+   * 磁盘上只会有已经落盘的步骤（正在跑的那一步还没写完），所以重建 = 抹掉现场。
+   */
+  function mergeLiveSession(session, messages, diskSteps) {
+    const turnOf = (round) => {
+      let turn = session.turns.find((item) => item.round === round);
+      if (!turn) {
+        turn = newTurn(session, round, "");
+        session.turns.sort((a, b) => a.round - b.round);
+      }
+      return turn;
+    };
+    // 内存里已经有的轮次：整轮跳过（可能是正在跑的那一轮，磁盘那份是旧的）。
+    const knownRounds = new Set(session.turns.map((turn) => turn.round));
+    for (const message of messages) {
+      const round = roundOf(message.round);
+      if (knownRounds.has(round)) continue;
+      const turn = turnOf(round);
+      if (message.role === "user") turn.question = typeof message.text === "string" ? message.text : turn.question;
+      else if (message.role === "assistant") turn.summary = typeof message.text === "string" ? message.text : turn.summary;
+      if (typeof message.reasoning === "string" && message.reasoning.length > 0) turn.reasoning = message.reasoning;
+    }
+    for (const disk of diskSteps) {
+      const found = findStep(session, disk.stepId);
+      if (found.step) {
+        fillMissingStepFields(found.step, disk);
+        continue;
+      }
+      // 磁盘有、内存没有（例如刚刷新过）：按 round 插到对应轮，没有那一轮就挂末轮末尾。
+      const turn = session.turns.find((item) => item.round === disk.round) || lastTurn(session);
+      if (!turn) continue;
+      turn.steps.push({ ...disk, index: turn.steps.length + 1 });
+    }
+    // status 保持内存值（running/awaiting）；只有磁盘里有 awaiting 而内存一条都没有时升为 awaiting。
+    const memoryAwaiting = session.turns.some((turn) => turn.steps.some((step) => step.status === "awaiting"));
+    const diskAwaiting = diskSteps.some((step) => step.status === "awaiting");
+    if (!memoryAwaiting && diskAwaiting) session.status = "awaiting";
+  }
+
   return {
     subscribe(fn) {
       if (typeof fn !== "function") return () => {};
@@ -425,8 +532,16 @@ export default function createAgentStore() {
       session.title = typeof full.title === "string" ? full.title : session.title;
       const messages = Array.isArray(full.messages) ? full.messages : [];
       const steps = Array.isArray(full.steps) ? full.steps : [];
+      // 磁盘上的步骤先统一成内存形状（why / exitCode / durationMs 读磁盘值，缺陷 2）。
+      const diskSteps = steps.map((step) => ({ ...stepFromDisk(step), round: roundOf(step.round) }));
+      // 0.4.0 b10fix 缺陷 1：内存里这个会话**正在跑** → 只合并补齐，绝不按磁盘重建。
+      if (isLiveSession(session)) {
+        mergeLiveSession(session, messages, diskSteps);
+        if (currentSessionId !== key && !currentSessionId) currentSessionId = key;
+        notify();
+        return true;
+      }
       const rounds = new Map();
-      const roundOf = (value) => (Number.isFinite(value) && value > 0 ? value : 1);
       for (const message of messages) {
         const round = roundOf(message.round);
         if (!rounds.has(round)) rounds.set(round, newTurn(session, round, ""));
@@ -435,28 +550,9 @@ export default function createAgentStore() {
         else if (message.role === "assistant") turn.summary = typeof message.text === "string" ? message.text : turn.summary;
         if (typeof message.reasoning === "string" && message.reasoning.length > 0) turn.reasoning = message.reasoning;
       }
-      for (const step of steps) {
-        const round = roundOf(step.round);
-        if (!rounds.has(round)) rounds.set(round, newTurn(session, round, ""));
-        rounds.get(round).steps.push({
-          stepId: step.stepId,
-          index: rounds.get(round).steps.length + 1,
-          // 0.4.0 需求 10：重开抽屉时历史里的编辑类步骤（含 diff）不许丢。
-          kind: step.kind === "note" ? "note" : step.kind === "edit" ? "edit" : "command",
-          ...(typeof step.editPath === "string" && step.editPath ? { editPath: step.editPath } : {}),
-          ...(step.diff && typeof step.diff === "object" ? { diff: step.diff } : {}),
-          // 0.4.0 需求 10：审阅结论跟着步骤落盘，重开抽屉时要原样接回来（不能是空白）。
-          // 实时帧（agent.step）不带 review —— 审阅结论走落盘 + 重开抽屉这条路径，
-          // 服务端协议不为它加字段。
-          ...(step.review && typeof step.review === "object" ? { review: step.review } : {}),
-          status: pickStepStatus(step.status),
-          command: typeof step.command === "string" ? step.command : "",
-          why: "",
-          output: typeof step.output === "string" ? step.output : "",
-          exitCode: null,
-          durationMs: null,
-          userText: "",
-        });
+      for (const step of diskSteps) {
+        if (!rounds.has(step.round)) rounds.set(step.round, newTurn(session, step.round, ""));
+        rounds.get(step.round).steps.push({ ...step, index: rounds.get(step.round).steps.length + 1 });
       }
       if (rounds.size > 0) {
         session.turns = [...rounds.entries()].sort((a, b) => a[0] - b[0]).map(([, turn]) => turn);

@@ -713,6 +713,8 @@ export function createAgentRunner(opts = {}) {
           status: auto ? "running" : "awaiting",
           startedAt: Date.now(),
           review: reviewRecord,
+          // 0.4.0 b10fix（需求 10）：为什么跑这条要落盘，否则重开会话就只剩一条光命令。
+          why: typeof why === "string" ? why : "",
         });
 
         if (!auto) {
@@ -731,7 +733,7 @@ export function createAgentRunner(opts = {}) {
           });
           if (stopped || answer.aborted) {
             emit({ type: "agent.step", requestId, taskId, stepId, index, kind: "command", status: "skipped", command, why, review: reviewRecord });
-            recordStep({ stepId, command, decision: "confirm", status: "skipped", endedAt: Date.now(), review: reviewRecord });
+            recordStep({ stepId, command, decision: "confirm", status: "skipped", endedAt: Date.now(), review: reviewRecord, why: typeof why === "string" ? why : "" });
             return { denied: true, aborted: true, userText: "任务已停止，不要再执行任何命令。" };
           }
           if (!answer.approved) {
@@ -748,7 +750,7 @@ export function createAgentRunner(opts = {}) {
               userText: answer.timeout ? "等你确认超时了，这条没有执行。" : DENIED_USER_TEXT,
               review: reviewRecord,
             });
-            recordStep({ stepId, command, decision: "confirm", status: "denied", endedAt: Date.now(), review: reviewRecord });
+            recordStep({ stepId, command, decision: "confirm", status: "denied", endedAt: Date.now(), review: reviewRecord, why: typeof why === "string" ? why : "" });
             return { denied: true, userText: DENIED_USER_TEXT };
           }
           if (answer.scope === "rest") autoRest = true;
@@ -764,7 +766,7 @@ export function createAgentRunner(opts = {}) {
             why,
             review: reviewRecord,
           });
-          recordStep({ stepId, command, decision: "confirm", status: "running", review: reviewRecord });
+          recordStep({ stepId, command, decision: "confirm", status: "running", review: reviewRecord, why: typeof why === "string" ? why : "" });
         }
 
         // 2. 执行
@@ -813,6 +815,10 @@ export function createAgentRunner(opts = {}) {
             output: failedOutput,
             endedAt: Date.now(),
             review: reviewRecord,
+            // 0.4.0 b10fix：失败那一次同样要留住为什么跑、退出码、耗时。
+            why: typeof why === "string" ? why : "",
+            exitCode: runResult && Number.isFinite(runResult.exitCode) ? runResult.exitCode : null,
+            durationMs: runResult && Number.isFinite(runResult.durationMs) ? runResult.durationMs : null,
           });
           if (code === "EXEC_UNSUPPORTED") {
             return { error: code, userText: `${userText}${UNSUPPORTED_HINT}` };
@@ -822,6 +828,9 @@ export function createAgentRunner(opts = {}) {
 
         const output = clampOutput(runResult.output);
         const status = runResult.exitCode === 0 ? "done" : "failed";
+        // 0.4.0 b10fix：落盘与实时帧用同一份数字，别一处取 runResult 一处不取。
+        const exitCodeValue = runResult.exitCode === undefined ? null : runResult.exitCode;
+        const durationValue = Number.isFinite(runResult.durationMs) ? runResult.durationMs : null;
         emit({
           type: "agent.step",
           requestId,
@@ -833,8 +842,8 @@ export function createAgentRunner(opts = {}) {
           command,
           why,
           output,
-          exitCode: runResult.exitCode === undefined ? null : runResult.exitCode,
-          durationMs: runResult.durationMs === undefined ? undefined : runResult.durationMs,
+          exitCode: exitCodeValue,
+          durationMs: durationValue === null ? undefined : durationValue,
           ...(runResult.userText ? { userText: runResult.userText } : {}),
           review: reviewRecord,
         });
@@ -846,6 +855,9 @@ export function createAgentRunner(opts = {}) {
           output,
           endedAt: Date.now(),
           review: reviewRecord,
+          why: typeof why === "string" ? why : "",
+          exitCode: exitCodeValue,
+          ...(durationValue === null ? {} : { durationMs: durationValue }),
         });
 
         return {
@@ -964,6 +976,9 @@ export function createAgentRunner(opts = {}) {
           review.decision = "auto";
           review.reason = "用户已选择剩下的都自动执行";
           review.tier = "edit-auto";
+          // 0.4.0 b10fix：与命令路径对齐。没有这个字段，抽屉会落到「AI 自己放行了」
+          // 那一支，把自己说成 AI 的判断（用户明明点过「剩下的都自动执行」）。
+          review.forcedBy = "autoRest";
         }
 
         emit({
@@ -990,6 +1005,7 @@ export function createAgentRunner(opts = {}) {
           decision: auto ? "auto" : "confirm",
           status: auto ? "running" : "awaiting",
           startedAt: Date.now(),
+          why: whyText,
         });
 
         if (!auto) {
@@ -1023,7 +1039,7 @@ export function createAgentRunner(opts = {}) {
               diff,
               review,
             });
-            recordStep({ stepId, editPath: path, diff, review, status: "skipped", endedAt: Date.now() });
+            recordStep({ stepId, editPath: path, diff, review, status: "skipped", endedAt: Date.now(), why: whyText });
             return { denied: true, aborted: true, userText: "任务已停止，不要再改任何文件。" };
           }
           if (!answer.approved) {
@@ -1045,7 +1061,7 @@ export function createAgentRunner(opts = {}) {
               userText,
               review,
             });
-            recordStep({ stepId, editPath: path, diff, review, status: "denied", endedAt: Date.now() });
+            recordStep({ stepId, editPath: path, diff, review, status: "denied", endedAt: Date.now(), why: whyText });
             return { denied: true, userText };
           }
           if (answer.scope === "rest") autoRest = true;
@@ -1070,6 +1086,7 @@ export function createAgentRunner(opts = {}) {
             review,
             decision: "confirm",
             status: "running",
+            why: whyText,
           });
         }
 
@@ -1101,6 +1118,7 @@ export function createAgentRunner(opts = {}) {
             decision: auto ? "auto" : "confirm",
             status: "failed",
             endedAt: Date.now(),
+            why: whyText,
           });
           return { error: (error && error.code) || "WRITE_FAILED", userText };
         }
@@ -1127,6 +1145,7 @@ export function createAgentRunner(opts = {}) {
           decision: auto ? "auto" : "confirm",
           status: "done",
           endedAt: Date.now(),
+          why: whyText,
         });
         return { ok: true, path, created: !existed, added: diff.added, removed: diff.removed };
       },

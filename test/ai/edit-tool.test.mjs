@@ -346,3 +346,69 @@ test("review 落盘：最后一次 upsert 里 review.decision 与 diff.added 都
   // 初始那次 upsert 同样要带 review（自动放行时也能回答「为什么没问我」）。
   assert.ok(upserts[0].review && upserts[0].review.decision === "confirm");
 });
+
+// ------------------------------------------------------------------ 7. autoRest
+
+// 0.4.0 b10fix 缺陷 3：用户点过「剩下的都自动执行」之后，edit 路径也自动放行，
+// 但以前没写 review.forcedBy —— 前端 reviewHeadline 判 `view.forcedBy === "autoRest"`
+// 不成立，落到 decision === "auto" 那一支，把用户自己的授权显示成
+// 「AI 自己放行了：用户已选择剩下的都自动执行」（自相矛盾）。
+// 命令路径（run_command）早就写了，这里要求 edit 路径与它对齐。
+test("autoRest：第二次改文件自动放行时 review.forcedBy === autoRest（与命令路径对齐）", async () => {
+  const send = makeSend();
+  const fs = fakeFs({ content: "a\nb\nc" });
+  const upserts = [];
+  const store = {
+    upsertStep: async (_id, step) => {
+      upserts.push(step);
+      return null;
+    },
+    getSession: async () => null,
+    findByTerminal: async () => null,
+    createSession: async () => ({ id: "s-edit-autorest", title: "" }),
+    appendMessage: async () => null,
+    setStatus: async () => null,
+    markBusy: () => {},
+    flush: async () => {},
+  };
+  const { agent } = startEdit({
+    plan: [
+      { path: "/home/deploy/notes.txt", why: "把 b 改成 B", oldText: "b", newText: "B" },
+      // 假 fs 不落盘（读永远返回预置内容），所以第二处用原文里还在的 c。
+      { path: "/home/deploy/notes.txt", why: "再把 c 改成 C", oldText: "c", newText: "C" },
+    ],
+    send,
+    fs,
+    sessions: store,
+    text: "改了两处。",
+  });
+
+  // 第一处：弹确认卡，用户点「同意」并选 scope=rest（剩下的都自动执行）。
+  const approval = (await waitForFrame(send, "agent.approval"))[0];
+  agent.resolveApproval({ approvalId: approval.approvalId, approved: true, scope: "rest" });
+  await waitForFrame(send, "agent.done");
+  await waitUntil(() => upserts.filter((step) => step.status === "done").length >= 2);
+
+  // 第二处不该再问用户。
+  assert.equal(send.ofType("agent.approval").length, 1, "scope=rest 之后不许再弹确认卡");
+
+  const steps = send.ofType("agent.step").filter((frame) => frame.kind === "edit");
+  const autoStep = steps.find((frame) => frame.review && frame.review.decision === "auto");
+  assert.ok(autoStep, `要有一步被自动放行，实际 ${JSON.stringify(steps.map((frame) => frame.review && frame.review.decision))}`);
+  assert.equal(autoStep.review.forcedBy, "autoRest", "edit 路径必须写 forcedBy=autoRest（否则前端说是 AI 自己放行的）");
+  assert.equal(autoStep.review.tier, "edit-auto", "tier 仍是 edit-auto");
+  assert.equal(autoStep.review.reason, "用户已选择剩下的都自动执行");
+
+  // 落盘那份（recordStep → upsertStep）同样要带 forcedBy。
+  const persisted = upserts.filter((step) => step.review && step.review.decision === "auto");
+  assert.ok(persisted.length > 0, "自动放行也要落盘");
+  for (const step of persisted) {
+    assert.equal(step.review.forcedBy, "autoRest", "落盘的 review 也要有 forcedBy");
+    assert.equal(step.review.tier, "edit-auto");
+  }
+  // 缺陷 2 顺带：改文件步骤的「为什么」也要落盘。
+  assert.ok(
+    persisted.every((step) => step.why === "再把 c 改成 C"),
+    `落盘的 why 应为「再把 c 改成 C」，实际 ${JSON.stringify(persisted.map((step) => step.why))}`,
+  );
+});

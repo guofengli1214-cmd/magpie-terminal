@@ -490,3 +490,92 @@ test("upsertStep 的体积护栏：diff 超过 64 KB 只留前 200 条并置 tru
     assert.equal(stored.added, 600, "统计数字保持原值");
   });
 });
+
+// ---------------------------------------------------------------------------
+// 0.4.0 b10fix 缺陷 2：why / exitCode / durationMs 必须真的落盘。
+//
+// 以前 normalizeSession 的 steps 映射只输出 10 个字段，upsertStep 的 existing
+// 白名单也没有这三样 —— agent.mjs 每处 recordStep 传进去的值全被丢掉。
+// 后果：重开页面 / 切标签回来后，「AI 为什么跑这条」「命令成功了吗」永久丢失。
+// ---------------------------------------------------------------------------
+
+test("b10fix：upsertStep 落盘 why / exitCode / durationMs，回读三字段都在", async () => {
+  await withStore(async ({ store, dir }) => {
+    const session = await store.createSession({ terminalId: "t1" });
+    await store.upsertStep(session.id, {
+      stepId: "d1",
+      command: "df -h",
+      decision: "auto",
+      status: "done",
+      output: "/dev/sda1 71%",
+      why: "看根分区还剩多少空间",
+      exitCode: 0,
+      durationMs: 128,
+      startedAt: 1000,
+      endedAt: 1128,
+      round: 1,
+    });
+
+    // 1. 走 store.getSession（normalizeSession 这条路径）。
+    const back = await store.getSession(session.id);
+    const step = back.steps.find((item) => item.stepId === "d1");
+    assert.equal(step.why, "看根分区还剩多少空间", "normalizeSession 不许丢掉 why");
+    assert.equal(step.exitCode, 0, "normalizeSession 不许丢掉 exitCode（0 也是有效值）");
+    assert.equal(step.durationMs, 128, "normalizeSession 不许丢掉 durationMs");
+
+    // 2. 直接读文件（绕过 store 的内存缓存，证明真的写进 JSON 了）。
+    const raw = JSON.parse(await readFile(path.join(dir, `${session.id}.json`), "utf8"));
+    const onDisk = raw.steps.find((item) => item.stepId === "d1");
+    assert.equal(onDisk.why, "看根分区还剩多少空间", "why 必须真的写进文件");
+    assert.equal(onDisk.exitCode, 0, "exitCode 必须真的写进文件");
+    assert.equal(onDisk.durationMs, 128, "durationMs 必须真的写进文件");
+  });
+});
+
+test("b10fix：再 upsert 一次只改 status，why / exitCode / durationMs 不丢", async () => {
+  await withStore(async ({ store }) => {
+    const session = await store.createSession({ terminalId: "t1" });
+    await store.upsertStep(session.id, {
+      stepId: "d2",
+      command: "rm -rf build",
+      decision: "confirm",
+      status: "running",
+      why: "删掉旧的构建产物",
+      exitCode: 0,
+      durationMs: 42,
+      startedAt: 1000,
+      round: 1,
+    });
+    // 第二次推送：只有状态变化（agent.mjs 的 done 帧就是这样只带 status/output）。
+    await store.upsertStep(session.id, { stepId: "d2", status: "done", endedAt: 2000, round: 1 });
+
+    const back = await store.getSession(session.id);
+    const step = back.steps.find((item) => item.stepId === "d2");
+    assert.equal(back.steps.length, 1, "同一个 stepId 只留一条");
+    assert.equal(step.status, "done", "状态要更新");
+    assert.equal(step.why, "删掉旧的构建产物", "existing 白名单补上 why 后不丢");
+    assert.equal(step.exitCode, 0, "existing 白名单补上 exitCode 后不丢");
+    assert.equal(step.durationMs, 42, "existing 白名单补上 durationMs 后不丢");
+  });
+});
+
+test("b10fix：缺 why / exitCode / durationMs 的老调用方不覆盖已有值（缺省是 \"\" / null）", async () => {
+  await withStore(async ({ store }) => {
+    const session = await store.createSession({ terminalId: "t1" });
+    await store.upsertStep(session.id, { stepId: "d3", command: "ls", status: "done", round: 1 });
+    const back = await store.getSession(session.id);
+    const step = back.steps.find((item) => item.stepId === "d3");
+    assert.equal(step.why, "", "没有 why 就是空串，不是 undefined");
+    assert.equal(step.exitCode, null, "没有 exitCode 就是 null（不是 0，别把「没记录」说成「成功」）");
+    assert.equal(step.durationMs, null);
+
+    // 带值的第二次推送要把它们写进去；随后不带值的推送不许抹掉。
+    await store.upsertStep(session.id, { stepId: "d3", status: "failed", why: "看目录", exitCode: 2, durationMs: 9 });
+    await store.upsertStep(session.id, { stepId: "d3", status: "failed", endedAt: 3000 });
+    const after = await store.getSession(session.id);
+    const last = after.steps.find((item) => item.stepId === "d3");
+    assert.equal(last.why, "看目录");
+    assert.equal(last.exitCode, 2, "exitCode 非 0 也要留住（失败的退出码同样重要）");
+    assert.equal(last.durationMs, 9);
+  });
+});

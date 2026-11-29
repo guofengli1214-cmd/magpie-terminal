@@ -119,6 +119,11 @@ function normalizeSession(raw, id) {
           diff: item.diff && typeof item.diff === "object" ? item.diff : null,
           editPath: text(item.editPath),
           review: item.review && typeof item.review === "object" ? item.review : null,
+          // 0.4.0 b10fix：这三样以前在 normalize 里被丢掉，重开会话后历史步骤
+          // 就再也答不出「AI 为什么跑这条」「命令成功了吗」。旧文件没有 → "" / null。
+          why: text(item.why),
+          exitCode: Number.isFinite(item.exitCode) ? item.exitCode : null,
+          durationMs: Number.isFinite(item.durationMs) ? item.durationMs : null,
         }))
     : [];
   return {
@@ -505,7 +510,8 @@ export function createSessionStore(opts = {}) {
    * @param {string} id
    * @param {{stepId:string, command?:string, decision?:"auto"|"confirm", status?:string,
    *          output?:string, startedAt?:number, endedAt?:number|null, round?:number,
-   *          diff?:object|null, editPath?:string, review?:object|null}} step
+   *          diff?:object|null, editPath?:string, review?:object|null,
+   *          why?:string, exitCode?:number, durationMs?:number}} step
    */
   async function upsertStep(id, step) {
     const input = step && typeof step === "object" ? step : {};
@@ -526,6 +532,10 @@ export function createSessionStore(opts = {}) {
         if (diff) existing.diff = diff;
         if (typeof input.editPath === "string") existing.editPath = editPath;
         if (review) existing.review = review;
+        // 0.4.0 b10fix：为什么跑这条 / 退出码 / 耗时也要能更新（缺字段的老调用方不覆盖）。
+        if (typeof input.why === "string") existing.why = input.why;
+        if (Number.isFinite(input.exitCode)) existing.exitCode = input.exitCode;
+        if (Number.isFinite(input.durationMs)) existing.durationMs = input.durationMs;
         return session;
       }
       session.steps.push({
@@ -540,6 +550,10 @@ export function createSessionStore(opts = {}) {
         diff,
         editPath,
         review,
+        // 0.4.0 b10fix：新建那一次同样要把这三样写进去。
+        why: text(input.why),
+        exitCode: Number.isFinite(input.exitCode) ? input.exitCode : null,
+        durationMs: Number.isFinite(input.durationMs) ? input.durationMs : null,
       });
       return session;
     });
