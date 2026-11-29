@@ -15,7 +15,7 @@ import createRail from "./ui/rail.js";
 import createHostsPanel from "./ui/hosts-panel.js";
 import createFilePanel from "./ui/file-panel.js";
 import createCommandOrb from "./ui/command-orb.js";
-import createApprovalPopover from "./ui/approval-popover.js";
+import createAgentBubbles from "./ui/agent-bubbles.js";
 
 const root = document.querySelector('[data-role="app"]');
 const railHost = document.querySelector('[data-role="rail"]');
@@ -49,6 +49,9 @@ let health = null;
 let lastAttachedId = null;
 // 重连时已发过 pty.attach、还在等 session.resumed / SESSION_GONE 的 id。
 const resumePendingIds = new Set();
+// 重连时已发过 agent.attach、还在等 agent.state 的 AI 会话 id（0.4.0 需求 6：
+// AI 任务与 socket 解耦，重连后要把在跑任务的输出流接管回来，别重复发）。
+const resumePendingAgentAttach = new Set();
 let aiDrawer = null;
 let toastStack = null;
 let settingsPanel = null;
@@ -60,8 +63,8 @@ let wsClient = null;
 let hostsPanel = null;
 let filePanel = null;
 let commandOrb = null;
-// TASK-FIX17-L3：未开抽屉时的浮层确认卡（与抽屉读同一份 agentStore 快照）。
-let approvalPopover = null;
+// 0.4.0：未开抽屉时的气泡列（与抽屉读同一份 agentStore 快照）。
+let agentBubbles = null;
 // 远程会话建连中的 hostId → 等 session.created 时补上的元数据（用于建标签后同步面板）。
 let pendingRemoteHost = null;
 
@@ -320,10 +323,10 @@ function remoteAddrOf(frame) {
 
 function handleFrame(frame) {
   const handled = dispatchFrame(frame);
-  // R5：每个 `agent.*` 帧处理**末尾**刷新浮层确认卡。放在这里而不是每个 case
+  // 每个 `agent.*` 帧处理**末尾**刷新气泡列。放在这里而不是每个 case
   // 里，是为了让「以后新加一个 agent.* 分支忘了刷」这种漏没法再发生。
   if (frame && typeof frame.type === "string" && frame.type.startsWith("agent.")) {
-    refreshApprovalPopover();
+    refreshAgentBubbles();
   }
   return handled;
 }
@@ -500,6 +503,17 @@ function dispatchFrame(frame) {
       arriveAiResult();
       return;
     }
+    case "agent.state": {
+      // 0.4.0 需求 6：重连后服务端回的接管快照（F2 卡 §3.1 agent.state）。
+      // 它不是新一轮任务，只是「手上这个任务还在跑」的事实，所以走 store 的续接方法，
+      // 不许当成 agent.start（那会凭空开一轮）。
+      if (aiDrawer) aiDrawer.notifyAgentFrame();
+      const aiSessionId = frame && typeof frame.sessionId === "string" ? frame.sessionId : "";
+      if (aiSessionId) resumePendingAgentAttach.delete(aiSessionId);
+      if (typeof frame.requestId === "string" && frame.requestId) clearPendingAgentRequest(frame);
+      agentStore.onState(frame);
+      return;
+    }
     case "agent.start": {
       if (aiDrawer) aiDrawer.notifyAgentFrame();
       clearPendingAgentRequest(frame);
@@ -548,6 +562,11 @@ function dispatchFrame(frame) {
       return;
     }
     case "agent.error": {
+      // 0.4.0 需求 6：agent.attach 撞上「任务已经跑完了」是正常情况（重连与收尾的赛跑），
+      // 服务端用 requestId:"" 标记它不是任何一个 agent.run 的失败 —— 静默丢弃。
+      if (frame && frame.code === "TASK_NOT_FOUND" && !frame.requestId) {
+        return;
+      }
       if (aiDrawer) aiDrawer.notifyAgentFrame();
       clearPendingAgentRequest(frame);
       const result = agentStore.onError(frame);
@@ -600,6 +619,15 @@ function handleWsStatus(status) {
       const sent = wsClient.send({ type: "pty.attach", id: session.id });
       if (!sent) resumePendingIds.delete(session.id);
     }
+
+    // 0.4.0 需求 6：AI 任务与 socket 解耦（服务端 F2），重连后要把输出流接管回来。
+    // 只认**当前会话**的已落盘 id：草稿（draft:）服务端不认识，别发。
+    const aiSessionId = agentStore.currentServerSessionId();
+    if (aiSessionId && !resumePendingAgentAttach.has(aiSessionId)) {
+      resumePendingAgentAttach.add(aiSessionId);
+      const sent = wsClient.send({ type: "agent.attach", aiSessionId });
+      if (!sent) resumePendingAgentAttach.delete(aiSessionId);
+    }
     return;
   }
   if (status.state === "connecting") {
@@ -610,6 +638,7 @@ function handleWsStatus(status) {
   if (status.staleToken === true) store.setStaleToken(true);
   // 断线：清掉 pending 标记，下次 open 时重新 attach。
   resumePendingIds.clear();
+  resumePendingAgentAttach.clear();
   store.setConnection("closed");
 }
 
@@ -716,10 +745,41 @@ async function refreshAiSessions() {
   return payload.sessions || [];
 }
 
+/**
+ * 一条 AI 会话属于哪个终端（0.4.0 需求 8：会话不能跨终端）。
+ *
+ * 返回值三种：
+ *   - 终端还活着 → 返回终端 store 里的那个 session 对象；
+ *   - 会话记录的 terminalId 指向一个已经关掉的标签 → 返回 null；
+ *   - 会话没有 terminalId（老数据 / 服务端兜底建的）→ 返回 null。
+ *
+ * 为什么要回终端对象而不是 id：调用方要拿它跟 `store.getSnapshot().activeId` 比，
+ * 顺手还要用 `owner.id`，直接回对象能少一次查表（也避免查完就变）。
+ *
+ * @param {string} sessionId AI 会话 id
+ * @returns {object|null}
+ */
+function terminalOfAiSession(sessionId) {
+  if (!sessionId) return null;
+  const item = agentStore.getSnapshot().sessions.find((entry) => entry.id === sessionId);
+  const terminalId = item && typeof item.terminalId === "string" ? item.terminalId : "";
+  if (!terminalId) return null;
+  return store.getSession(terminalId);
+}
+
+/** 会话记录里有没有 terminalId（用来区分「终端已关」和「压根没绑定」）。 */
+function aiSessionTerminalId(sessionId) {
+  if (!sessionId) return "";
+  const item = agentStore.getSnapshot().sessions.find((entry) => entry.id === sessionId);
+  return item && typeof item.terminalId === "string" ? item.terminalId : "";
+}
+
 /** 切终端标签 → 抽屉切到该终端绑定的会话（卡片 §5.5）。 */
 function focusTerminalSession() {
   const meta = activeTerminalMeta();
   if (!meta) return;
+  // 切换终端标签 → 该终端最新会话；没有已落会话时 focusTerminal 会给草稿，
+  // 用户下一条消息才会真正建会话（0.4.0 需求 8 的「没有会话就创建新会话」）。
   agentStore.focusTerminal(meta.id, meta);
   // 已落的会话要把时间线拉回来（刷新后 / 切回标签）。
   const bound = agentStore.getSnapshot().sessions.find((item) => item.terminalId === meta.id);
@@ -755,7 +815,7 @@ function logInternal(text) {
 }
 
 /**
- * 浮层确认卡的**唯一**刷新点（TASK-FIX17-L3 R5）。
+ * 气泡列的**唯一**刷新点（0.4.0）。
  *
  * 调用时机：每个 `agent.*` 帧处理末尾（handleFrame）、onApprove 之后、
  * 抽屉开合（openDrawer / closeDrawer）、beginRun 之后、以及 agentStore 的订阅里。
@@ -766,9 +826,9 @@ function logInternal(text) {
  *
  * @returns {{visible: boolean, count: number}|null}
  */
-function refreshApprovalPopover() {
-  if (!approvalPopover) return null;
-  return approvalPopover.render(agentStore.getSnapshot());
+function refreshAgentBubbles() {
+  if (!agentBubbles) return null;
+  return agentBubbles.render(agentStore.getSnapshot());
 }
 
 function openDrawer({ focus = false } = {}) {
@@ -776,15 +836,15 @@ function openDrawer({ focus = false } = {}) {
   store.setAiUnread(false);
   applyAiOpen(true);
   if (focus && aiDrawer) aiDrawer.focusInput();
-  // 抽屉打开 → 浮层让位（抽屉里自己有卡片，两层同时出现等于问两次）。
-  refreshApprovalPopover();
+  // 抽屉打开 → 气泡列让位（抽屉里本来就有时间线与卡片，两层同时出现等于问两次）。
+  refreshAgentBubbles();
 }
 
 function closeDrawer() {
   store.setAiOpen(false);
   applyAiOpen(false);
-  // 抽屉关回去但仍有待确认 → 浮层重新出现（R5：隐藏不清状态）。
-  refreshApprovalPopover();
+  // 抽屉关回去但仍有待确认 → 气泡列重新出现（隐藏不清状态）。
+  refreshAgentBubbles();
 }
 
 function toggleAi() {
@@ -828,6 +888,14 @@ function askAgent(payload, { openDrawer: shouldOpenDrawer = true } = {}) {
     ...(meta.hostId ? { hostId: meta.hostId, hostName: meta.hostName, hostAddr: meta.hostAddr } : {}),
   };
   const frame = { type: "agent.run", requestId, question, context };
+  // 0.4.0 需求 8：只许续**这个终端自己的**会话。
+  // 抽屉/悬浮球都可能停在别的终端的会话上（用户刚点了下拉还没切标签这种），
+  // 把别人的 sessionId 发出去＝串台，所以这里以 active.id 为准就地纠正。
+  const currentTerminalId = agentStore.getSnapshot().currentTerminalId || "";
+  if (agentStore.currentServerSessionId() && currentTerminalId !== active.id) {
+    logInternal(`会话与终端不匹配（会话属于 ${currentTerminalId || "未绑定"}，当前 ${active.id}），改按当前终端续会话`);
+    agentStore.focusTerminal(active.id, meta);
+  }
   // TASK-V4-H §5.2：续哪个 AI 会话（草稿不带：让服务端按终端兜底或新建）。
   const aiSessionId = agentStore.currentServerSessionId();
   if (aiSessionId) frame.sessionId = aiSessionId;
@@ -838,13 +906,16 @@ function askAgent(payload, { openDrawer: shouldOpenDrawer = true } = {}) {
     return "send-failed";
   }
   pendingAgentRequestId = requestId;
+  // 0.4.0 需求 6：send 在断线时会把这个帧排进 outbox 并返回 true（见 ws-client 的
+  // QUEUEABLE_FRAME_TYPES），所以下面 beginRun 可能先于服务端收到请求，本地短暂
+  // 显示 running 是预期行为；如果一直连不上，状态栏的重连提示会盖住它。
   // 有活动任务时 beginRun 只记下这次请求、不清当前状态（等 agent.start 再切）。
   const begun = agentStore.beginRun({ requestId, question });
   if (begun && begun.adopted === false) {
     logInternal(`上一个任务还在跑，本次 agent.run 等 agent.start 再接管（requestId=${requestId}）`);
   }
-  // beginRun 之后浮层要跟着走（新一轮接管 / 清旧待确认都由它反映）。
-  refreshApprovalPopover();
+  // beginRun 之后气泡列要跟着走（新一轮接管 / 清旧待确认都由它反映）。
+  refreshAgentBubbles();
   if (shouldOpenDrawer) openDrawer();
   return "sent";
 }
@@ -891,8 +962,8 @@ function stopAgent() {
   if (!snapshot.requestId) return;
   wsClient.send({ type: "agent.stop", requestId: snapshot.requestId });
   agentStore.markStopped();
-  // markStopped 会清掉待确认（包括浮层正在显示的那一条）→ 卡片要跟着消失。
-  refreshApprovalPopover();
+  // markStopped 会清掉待确认（包括气泡列里正在显示的那一条）→ 气泡要跟着消失。
+  refreshAgentBubbles();
 }
 
 /** #root[data-ai-open] / 把手 aria-expanded 的唯一同步点。
@@ -1154,19 +1225,162 @@ function startThemeSync() {
   return themeSync;
 }
 
-/**
- * 终端区空态（0.3.0）：没有会话时显示「还没有连接任何主机」。
+/* ------------------------------------------------------------------ *
+ * 终端区空态（0.3.0 起；0.4.0 加了「空态主机列表」）
  *
  * 节点写在 app/index.html 里（`data-role="terminal-empty"`，位于 terminal-host 之后、
- * file-panel-host 之前），这里只负责按「会话数是否为 0」切 hidden 并绑「添加主机」。
+ * file-panel-host 之前）。这里负责两件事：
+ *   1. 按「会话数是否为 0」切 hidden；
+ *   2. 空态可见时列出已配置主机，点一台直接连（0.4.0，A 卡）。
  * 订阅 store：会话连上 / 关掉都自动跟着变，不需要各处手动调。
+ * ------------------------------------------------------------------ */
+
+/** 空态主机列表的防竞态 token：回来时不是最新一发就丢弃（与 refreshAiSessions 同款）。 */
+let emptyHostsToken = 0;
+/** 「读不到主机清单」的状态栏提示只发一次；下一次读取成功后再允许发。 */
+let emptyHostsNoticeShown = false;
+
+/** 这台主机是不是已经有跑着的会话（决定空态里那行是「连接」还是「已连接」）。 */
+function runningSessionOfHost(snapshot, hostId) {
+  if (!snapshot || !Array.isArray(snapshot.sessions)) return null;
+  return (
+    snapshot.sessions.find(
+      (session) =>
+        session.kind === "remote" && session.hostId === hostId && session.status === "running",
+    ) || null
+  );
+}
+
+/** 主机有没有可用凭据（与 hosts-panel 的 connectHost 同口径，只用于加提示，不做决策）。 */
+function hostHasCredentials(host) {
+  if (host.hasSecret) return true;
+  return host.authType === "privateKey" && Boolean(host.privateKeyPath);
+}
+
+/** 空态里的主机清单容器（不存在就说明 index.html 结构变了，直接放弃）。 */
+function emptyHostsMount() {
+  return terminalEmptyHost ? terminalEmptyHost.querySelector('[data-role="terminal-empty-hosts"]') : null;
+}
+
+/**
+ * 把主机清单画进空态。
+ *
+ * 为什么每台给一整条按钮：空态的用途就是「点一下就连」，一行一台是最短路径；
+ * 已连接的那台不重复建会话，而是切到既有标签（再建一个就是两条一模一样的 ssh）。
+ *
+ * @param {object} snapshot 会话 store 快照（判「已连接」用）
  */
+async function renderEmptyHosts(snapshot) {
+  const mount = emptyHostsMount();
+  if (!mount) return;
+  const token = ++emptyHostsToken;
+  const snap = snapshot || store.getSnapshot();
+  const result = await api.hosts();
+  // 竞态：另一发请求已经先回来了（或空态已消失），这一发的结果就地作废。
+  if (token !== emptyHostsToken) return;
+  mount.textContent = "";
+  // role 跟着内容走：只有「真的是一列条目」时才是 list，
+  // 占位那两行是一句说明（挂在 list 里对读屏是无效结构）。
+  mount.removeAttribute("role");
+
+  if (!result.ok) {
+    const line = document.createElement("p");
+    line.className = "terminal-empty-hosts-empty";
+    line.textContent = `读不到主机清单（${result.code}）。`;
+    mount.appendChild(line);
+    // 一次失败只提示一次：空态会跟着主机面板的增删重画，同样的失败重复弹
+    // 只会把状态栏刷成噪音。下一次读取成功就重置，保证「新的一次故障」还能说。
+    if (statusBar && !emptyHostsNoticeShown) {
+      emptyHostsNoticeShown = true;
+      statusBar.setNotice(result.userText || `读不到主机清单（${result.code}）`, "warn");
+    }
+    return;
+  }
+  emptyHostsNoticeShown = false;
+
+  const hosts = Array.isArray(result.data && result.data.hosts) ? result.data.hosts : [];
+  if (hosts.length === 0) {
+    const line = document.createElement("p");
+    line.className = "terminal-empty-hosts-empty";
+    line.textContent = "还没有配置主机。";
+    mount.appendChild(line);
+    return;
+  }
+
+  for (const host of hosts) {
+    const running = runningSessionOfHost(snap, host.id);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "terminal-empty-host";
+    button.setAttribute("data-role", "terminal-empty-host");
+    button.setAttribute("data-host-id", host.id);
+    button.setAttribute("data-connected", running ? "true" : "false");
+    // 读屏只念这一句：主机名 + 动作，不念地址那行的拼接（user@host:port 对读屏
+    // 是一串噪音）。已连接的那台仍念「连接」——它点下去的效果就是回到那个标签。
+    button.setAttribute("aria-label", `连接 ${host.name}`);
+
+    const dot = document.createElement("span");
+    dot.className = "terminal-empty-host-dot";
+    dot.setAttribute("aria-hidden", "true");
+    button.appendChild(dot);
+
+    const text = document.createElement("span");
+    text.className = "terminal-empty-host-text";
+    const name = document.createElement("span");
+    name.className = "terminal-empty-host-name";
+    name.textContent = host.name;
+    const address = `${host.username}@${host.host}:${host.port}`;
+    const addr = document.createElement("span");
+    addr.className = "terminal-empty-host-addr";
+    // 地址可能被 460px 的列宽截断：title 给全量，hover 能看到。
+    addr.setAttribute("title", address);
+    addr.textContent = address;
+    if (!hostHasCredentials(host)) {
+      // 缺凭据不是错误，只是「点下去会先弹表单」—— 提前说明，省一次意外。
+      addr.setAttribute("data-nocred", "true");
+      addr.textContent = `${address} · 未填凭据`;
+      addr.setAttribute("title", `${address} · 未填凭据`);
+    }
+    text.append(name, addr);
+    button.appendChild(text);
+
+    const go = document.createElement("span");
+    go.className = "terminal-empty-host-go";
+    go.setAttribute("aria-hidden", "true");
+    go.textContent = running ? "已连接" : "连接";
+    button.appendChild(go);
+    // 「已连接」用 aria-current 交给读屏（accessibility 语义就在这个词上），
+    // 视觉上那两个字只是给人看的重复。
+    if (running) button.setAttribute("aria-current", "true");
+
+    button.addEventListener("click", () => {
+      // 点击时重新判一次「已连接」：这份清单是拉数据那一刻画的，中间那台会话
+      // 可能刚断（切到一个已经没了的标签比多连一次更糟）。
+      const live = runningSessionOfHost(store.getSnapshot(), host.id);
+      if (live) {
+        // 已经有会话：切到那个标签就好，不要再连一次（否则是两条一模一样的 ssh）。
+        store.setActive(live.id);
+        return;
+      }
+      // 缺凭据 / 指纹未记录都由 connectHost 自己弹表单 / 核对卡，这里不复制逻辑。
+      if (hostsPanel) void hostsPanel.connect(host);
+    });
+    mount.appendChild(button);
+  }
+  // 每一台都画完之后再把 list 语义写上（中途失败不会留下半个 list）。
+  mount.setAttribute("role", "list");
+}
+
 function renderTerminalEmpty() {
   if (!terminalEmptyHost) return;
   const sync = (snapshot) => {
     const empty = !snapshot || !Array.isArray(snapshot.sessions) || snapshot.sessions.length === 0;
+    const wasEmpty = terminalEmptyHost.getAttribute("data-empty") === "true";
     terminalEmptyHost.hidden = !empty;
     terminalEmptyHost.setAttribute("data-empty", empty ? "true" : "false");
+    // 只在「非空 → 空」时拉一次：空态一直挂着时每次 store 变更都请求一遍
+    // /api/hosts 是白烧一发（终端每输出一帧都会走到这里）。
+    if (empty && !wasEmpty) void renderEmptyHosts(snapshot);
   };
   const cta = terminalEmptyHost.querySelector('[data-role="terminal-empty-add"]');
   if (cta) {
@@ -1250,6 +1464,13 @@ function init() {
   });
   hostsPanel.init();
 
+  // 用户在主机面板里增删主机后，空态那份清单必须跟着变（它是另一棵树）。
+  // 只在空态可见时才重画：不可见时拉数据没有意义，连上主机后回来也会重新拉。
+  hostsPanel.onHostsChanged(() => {
+    if (!terminalEmptyHost || terminalEmptyHost.hidden) return;
+    void renderEmptyHosts(store.getSnapshot());
+  });
+
   renderTerminalEmpty();
 
   /* ---------------- AI 抽屉（V3 取代底部 AI 条） ---------------- */
@@ -1273,9 +1494,29 @@ function init() {
       agentStore.newDraft(meta.id, meta);
       return true;
     },
-    /** 下拉里点一条会话 → 切过去并拉全文。 */
+    /**
+     * 下拉里点一条会话 → **先切到它所属的终端标签，再切会话**（0.4.0 需求 8）。
+     *
+     * 为什么顺序不能反：抽屉里显示的会话必须是「当前终端自己的」，用户接着提问
+     * 时 askAgent 取的是活动终端；如果只切 AI 会话不切终端，会话看着换了，
+     * 下一句仍然发给旧的终端，就是用户说的串台。
+     *
+     * 为什么顺序是「预置 lastFocusedTerminalId → setActive → selectSession」：
+     * `session-store.notify` 走的是 queueMicrotask，`app.js` 里那个订阅是**下一拍**才跑，
+     * 而它看到「活动标签变了」就会无条件调 focusTerminalSession()，把当前会话重置成
+     * 该终端最新那条 —— 用户在下列里点的那条就被悄悄改回去了。所以先把这个终端记到
+     * lastFocusedTerminalId，订阅里那个判断就不成立，不会覆盖；然后再切标签、最后切会话。
+     */
     onSelectSession: (sessionId) => {
       if (!sessionId) return false;
+      const owner = terminalOfAiSession(sessionId);
+      if (owner && store.getSnapshot().activeId !== owner.id) {
+        lastFocusedTerminalId = owner.id;
+        store.setActive(owner.id);
+      } else if (!owner && aiSessionTerminalId(sessionId).length > 0) {
+        // 终端已经关掉：内容还能看，但要如实说清楚为什么没有终端跟着切。
+        statusBar.setNotice("这条会话原来的终端已经关掉了，内容还能看，但没法在这个终端里继续动手。", "warn");
+      }
       agentStore.selectSession(sessionId);
       void restoreSessionIfNeeded(sessionId);
       return true;
@@ -1317,11 +1558,11 @@ function init() {
     // 唯一差别是第三个参数 `{openDrawer}`（抽屉默认 true，球的默认行为一个字不改）。
     onAsk: (payload, opts) => askAgent(payload, opts),
     // 审批按钮 → agent.approve（scope 默认 once；requestId 必须取当前活动任务）。
-    // TASK-FIX17-L3 R5：主体搬到模块级 approveAgent()，浮层确认卡用的是同一份。
+    // 主体在模块级 approveAgent()，气泡列用的也是同一份。
     onApprove: (payload) => {
       const ok = approveAgent(payload);
-      // 浮层卡片可能正在显示这一条：审批完立刻重算（本地已 removeApproval）。
-      refreshApprovalPopover();
+      // 气泡列可能正在显示这一条：审批完立刻重算（本地已 removeApproval）。
+      refreshAgentBubbles();
       return ok;
     },
     onStop: () => stopAgent(),
@@ -1387,10 +1628,10 @@ function init() {
     store.setAgentStatus(snapshot.status);
     // TASK-FIX17-L2 R6：悬浮球的忙碌态与抽屉同源（同一个 snapshot，不另判）。
     if (commandOrb) commandOrb.setBusy(agentBusy(snapshot));
-    // TASK-FIX17-L3 R5：浮层确认卡也读同一份 snapshot（store 的 notify 已经拍平，
+    // 气泡列也读同一份 snapshot（store 的 notify 已经拍平，
     // 这里只是把「异步才走到」的那几条路径（markStopped / 切换会话 / 服务端推帧）
     // 一并覆盖，不改任何状态。
-    refreshApprovalPopover();
+    refreshAgentBubbles();
     // 切到一个还没还原过、也没本地内容的会话 → 拉服务端全文填时间线。
     const id = snapshot.currentSessionId;
     if (id && !restoredSessionIds.has(id) && (!snapshot.turns || snapshot.turns.length === 0)) {
@@ -1398,9 +1639,14 @@ function init() {
     }
   });
 
-  // TASK-FIX17-L2 R6：终端底部居中的悬浮球。
+  // TASK-FIX17-L2 R6：终端区右下角的悬浮球（0.4.0 起由 fixed 改 absolute，挂在 .main 内）。
   // 与抽屉共用 askAgent（发送）/ stopAgent（停止）两条链路，只是不带 openDrawer。
+  // mount 显式指定 `[data-role="main"]`：球的位置全靠 CSS（absolute + right/bottom）算，
+  // 挂在 .main 里才能「贴终端右下角、随文件面板上移、不越出终端区」。
+  // mainHost 缺失时回落 terminalHost / body（createCommandOrb 自己也能兜 body），
+  // 只警告不抛错，否则一个被改坏的骨架会连带整页白屏。
   commandOrb = createCommandOrb({
+    mount: mainHost || terminalHost || document.body,
     onAsk: (payload, opts) => askAgent(payload, opts),
     onStop: () => stopAgent(),
     // 模型跟抽屉当前选中的一致（用户没选就是 null，交给服务端默认）。
@@ -1414,20 +1660,19 @@ function init() {
   });
   commandOrb.setBusy(agentBusy(agentStore.getSnapshot()));
 
-  // TASK-FIX17-L3：未开 AI 抽屉时的浮层确认卡。
-  // 与抽屉读同一份 agentStore 快照、走同一个 approveAgent（R5），自己不轮询、不自拼帧。
-  approvalPopover = createApprovalPopover({
-    mount: document.body,
+  // 0.4.0：抽屉收起时的气泡列（替代 0.3.0 的浮层确认卡）。
+  // 与抽屉读同一份 agentStore 快照、走同一个 approveAgent，自己不轮询、不自拼帧。
+  agentBubbles = createAgentBubbles({
+    mount: document.querySelector('[data-role="agent-bubbles-host"]') || mainHost || terminalHost || null,
     onApprove: (payload) => {
       const ok = approveAgent(payload);
-      refreshApprovalPopover();
+      refreshAgentBubbles();
       return ok;
     },
     onNotice: (text, tone) => statusBar && statusBar.setNotice(text, tone),
-    // R2：抽屉是否打开由 app.js 的 store 判，组件自己不猜 DOM 类名。
     isDrawerOpen: () => store.getSnapshot().aiOpen === true,
   });
-  refreshApprovalPopover();
+  refreshAgentBubbles();
 
   // V4-H：打开页面就拉一次会话列表（画下拉），并给首个标签绑上会话。
   void refreshAiSessions().then(() => focusTerminalSession());
@@ -1467,26 +1712,22 @@ function init() {
     if (root.getAttribute("data-ai-open") !== (open ? "true" : "false")) applyAiOpen(open);
   });
 
-  // TASK-FIX17-L3：交付前自查用（只读快照，只在 loopback 上挂）。
-  if (location.hostname === "127.0.0.1" || location.hostname === "localhost") {
-    Object.defineProperty(window, "__termDebugPopover", {
-      configurable: false,
-      enumerable: false,
-      writable: false,
-      value: () => {
-        const node = document.querySelector('[data-role="approval-popover"]');
-        if (!node) return null;
-        return {
-          hidden: node.hidden === true,
-          visible: node.getAttribute("data-visible") === "true",
-          command: (node.querySelector('[data-role="popover-command"]') || {}).textContent || "",
-          why: (node.querySelector('[data-role="popover-why"]') || {}).textContent || "",
-          effect: (node.querySelector('[data-role="popover-effect"]') || {}).textContent || "",
-          reason: (node.querySelector('[data-role="popover-reason"]') || {}).textContent || "",
-        };
+  // 探针钩子：让 CDP 能用构造好的 snapshot 直接画一遍气泡（不进真实模型）。
+  Object.defineProperty(window, "__termDebugBubbles", {
+    configurable: true,
+    value: {
+      render: (snapshot) => (agentBubbles ? agentBubbles.render(snapshot) : null),
+      measure: () => {
+        const root = document.querySelector('[data-role="agent-bubbles"]');
+        const main = document.querySelector('[data-role="main"]');
+        if (!root || !main) return null;
+        const r = root.getBoundingClientRect();
+        const m = main.getBoundingClientRect();
+        const cs = getComputedStyle(root);
+        return { visible: root.dataset.visible, width: r.width, mainWidth: m.width, right: r.right, bottom: r.bottom, mainBottom: m.bottom, display: cs.display };
       },
-    });
-  }
+    },
+  });
 
   // 健康行：只读，失败不阻塞终端。
   api.health().then((result) => {

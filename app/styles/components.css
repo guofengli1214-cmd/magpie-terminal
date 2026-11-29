@@ -3220,12 +3220,10 @@ button[disabled] {
   gap: 4px;
 }
 
-/* 文件面板展开时：AI 把手只在上方终端区域居中，不能盖住文件面板工具条
-   （1440×900、面板 420px 时实测会压住「关闭」按钮，点了没反应）。
-   --file-panel-h 由 app/ui/file-panel.js 在高度变化时写到 :root。 */
-html[data-files-open="true"] [data-role="ai-handle"] {
-  top: calc((100% - var(--file-panel-h, 224px)) / 2);
-}
+/* 0.4.0：这里原本有一条 `html[data-files-open="true"] [data-role="ai-handle"]`
+   的位移规则 —— 旧的右缘竖条把手垂直居中，文件面板展开后会压住工具条的
+   「关闭」按钮。把手改成终端右上角的图标后，它离文件面板永远隔着整个终端区，
+   这条规则失去存在理由，删掉比留一条假的约束好。 */
 
 /* 文件面板内部：[hidden] 必须真的隐藏。
    （作者样式里的 display: inline-flex / flex 会盖掉 UA 的 [hidden] { display:none }，
@@ -4211,16 +4209,471 @@ html[data-files-open="true"] [data-role="ai-handle"] {
   border-color: var(--term-fg);
 }
 
+/* ------------------------------------------------------------------ *
+ * 空态主机列表（0.4.0 A 卡）：空态中间直接列出已配置主机，点一台就连。
+ *
+ * 为什么在这里而不是只留「添加主机」按钮：用户打开插件的第一眼就该看到
+ * 「我能连什么」。让人先开主机面板再挑一台，是两次点击换一个确定的答案。
+ *
+ * 高度上限 46vh：主机多时列表自己滚，不把标题 / 说明 / 底部 CTA 顶出屏幕。
+ * 颜色一律走 var(--term-*)，宽度用 min(460px, 100%) —— 窄窗不与页面 CTA 打架。
+ * ------------------------------------------------------------------ */
+.terminal-empty-hosts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  /* 父级是居中的 flex 列：不加这个，主机多时列表会被压扁（而不是自己滚），
+     标题与「添加主机」反而纹丝不动 —— 用户看到的是半个条目。 */
+  flex: 0 0 auto;
+  width: min(460px, 100%);
+  max-height: min(46vh, 420px);
+  overflow-y: auto;
+  /* 上下留一点，避免第一行贴住 hint、最后一行贴住「添加主机」；
+     左右为 0：条目自己整宽，与下方 CTA 同一条视觉中线。 */
+  margin: 10px 0 4px;
+  /* 列表本身不吞滚轮：滚动条只在这个盒子里出现。 */
+  overscroll-behavior: contain;
+  text-align: left;
+}
+
+.terminal-empty-host {
+  appearance: none;
+  /* 整宽、左对齐：每台主机是一条可点的横条，不是一个居中的胶囊。 */
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--term-line-2);
+  border-radius: var(--term-radius-md);
+  background: var(--term-panel-2);
+  color: var(--term-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  /* flex-shrink:0：条目在可滚的列里会被压扁，10px 内边距会被吃掉。 */
+  flex: 0 0 auto;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.terminal-empty-host:hover {
+  background: var(--term-raise);
+  border-color: var(--term-line);
+}
+
+/* 焦点环复用全局 :focus-visible（2px --term-focus + --term-selection 光晕），
+   这里只补一条边色 —— 与下方 .terminal-empty-cta:focus-visible 同一个写法，
+   键盘用户在两个控件之间移动时看到的是同一圈，不用重新找。 */
+.terminal-empty-host:focus-visible {
+  border-color: var(--term-fg);
+}
+
+/* 已连接的那台：绿点 + 右侧「已连接」。用 data-connected 而不是 :has()，
+   旧 WebView2 没有 :has。 */
+.terminal-empty-host-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--term-dim);
+}
+
+.terminal-empty-host[data-connected="true"] .terminal-empty-host-dot {
+  background: var(--term-ok);
+}
+
+.terminal-empty-host-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.terminal-empty-host-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--term-fg);
+  /* 主机名可能是很长的 FQDN：单行省略，完整值在 addr 那行的 title 里。 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-empty-host-addr {
+  font-size: 11.5px;
+  color: var(--term-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 缺凭据：不是错误，但点下去会先弹表单 —— 用警示色提前说清楚。 */
+.terminal-empty-host-addr[data-nocred="true"] {
+  color: var(--term-danger);
+}
+
+.terminal-empty-host-go {
+  font-size: 11.5px;
+  color: var(--term-dim);
+  /* 被推到最右：一眼看出这一整条都是「连接」这一个动作。 */
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.terminal-empty-host[data-connected="true"] .terminal-empty-host-go {
+  color: var(--term-ok);
+}
+
+.terminal-empty-hosts-empty {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--term-dim);
+  text-align: center;
+}
+
+/* =====================================================================
+ * 卡片放大（0.4.0 需求 9：ai 会话栏内的各种卡片可以放大看完整内容）
+ *
+ * 一层遮罩 + 中央一个白板（.card-zoom / .card-zoom-box）：点任意卡片右上角的
+ * 「⤢」把命令、完整输出、diff 铺进来，点遮罩 / ✕ / Esc 关闭。
+ *
+ * 挂在抽屉根节点 `[data-role="ai-drawer"]` 里（position:absolute; inset:0），
+ * 所以只盖抽屉、不盖终端；抽屉一关它跟着走（visibility 由抽屉统一控制）。
+ *
+ * 颜色全部走变量：`--term-*` 是本仓的既有令牌（见 tokens.css），不新定义全局变量。
+ * diff 的增/删用 `--term-ok` / `--term-danger`（主题跟着 magpie 走）。
+ * ===================================================================== */
+
+.card-zoom-btn {
+  margin-left: auto;
+  border: 1px solid var(--term-line-2);
+  background: transparent;
+  color: var(--term-muted);
+  border-radius: 5px;
+  width: 22px;
+  height: 22px;
+  line-height: 1;
+  font-size: 12px;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.card-zoom-btn:hover {
+  color: var(--term-fg);
+  border-color: var(--term-accent);
+}
+
+.card-zoom {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--term-panel-bg) 70%, transparent);
+  backdrop-filter: blur(2px);
+}
+
+.card-zoom[hidden] { display: none; }
+
+.card-zoom-box {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 860px;
+  max-height: 100%;
+  background: var(--term-panel-bg);
+  border: 1px solid var(--term-line-2);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.card-zoom-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--term-line);
+}
+
+.card-zoom-title {
+  flex: 1 1 auto;
+  font-size: 12px;
+  color: var(--term-muted);
+}
+
+.card-zoom-close {
+  border: 0;
+  background: transparent;
+  color: var(--term-muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 4px;
+}
+
+.card-zoom-close:hover { color: var(--term-fg); }
+
+.card-zoom-body {
+  overflow: auto;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--term-fg-2);
+}
+
+.card-zoom-body pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0 0 8px;
+}
+
+.zoom-cmd,
+.zoom-out { font-family: var(--term-mono); }
+
+.zoom-why,
+.zoom-path,
+.zoom-empty {
+  color: var(--term-muted);
+  margin-bottom: 8px;
+}
+
+.agent-diff {
+  margin: 6px 0;
+  border: 1px solid var(--term-line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.diff-head {
+  display: flex;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--term-line);
+  font-size: 11px;
+}
+
+.diff-add-count { color: var(--term-ok); }
+.diff-del-count { color: var(--term-danger); }
+.diff-note { color: var(--term-muted); }
+
+.diff-body {
+  margin: 0;
+  padding: 6px 8px;
+  font-family: var(--term-mono);
+  font-size: 11px;
+  overflow: auto;
+  max-height: 320px;
+}
+
+.diff-line {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diff-add { color: var(--term-ok); }
+.diff-del { color: var(--term-danger); }
+.diff-ctx { color: var(--term-muted); }
+.diff-empty { padding: 6px 8px; font-size: 11px; color: var(--term-muted); }
+
+/* =====================================================================
+ * 已执行步骤的审阅结论（0.4.0 需求 10：命令跑完也要能看出 AI 怎么判的）
+ *
+ * 两条用户原话落到这里的形状：
+ *   1. 「审阅结果执行完都要保留」→ 这一行是 step.review 的唯一可见出口，
+ *      历史步骤（重开抽屉从会话文件接回来的）也走同一条渲染；
+ *   2. 「ai 自动放行也要显示为什么能够自动放行」→ 自动放行那一支必须**明显**，
+ *      所以用自己的底色 + 左侧竖线，而不是一行灰字。
+ *
+ * 颜色全部走变量（本仓规矩：不许颜色字面量）：
+ *   自动放行 --term-accent-soft / --term-accent（它是「省了你一次确认」的好事，
+ *   **不用**红/危险色）；问过你 --term-warn-soft / --term-warn（与确认卡同色系）。
+ * 角标复用既有的 .review-mark / .review-tip（见上方「审核角标四态」段），
+ * 这里只给它归位（靠右、不撑高这一行）。
+ * ===================================================================== */
+
+/* 有审阅结论的卡片不能被 `overflow: hidden` 裁掉角标的悬停说明。
+   —— 只对带 `data-has-review` 的卡片生效（老会话没有这个属性，布局一个像素不变）。
+   卡片内部可滚动的块（diff / 输出）自己有 overflow，不受这一行影响。 */
+[data-role="agent-step"][data-has-review="true"] {
+  overflow: visible;
+}
+
+[data-role="agent-step"] .step-review {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 8px 5px 10px;
+  border-top: 1px solid var(--term-line);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--term-fg-2);
+  /* 卡片为了 tooltip 改成了 overflow:visible（见上），靠父级 overflow 收的圆角
+     要自己补回来：这一行是卡片里最后一个块。 */
+  border-radius: 0 0 var(--term-radius-lg) var(--term-radius-lg);
+}
+
+/* 自动放行：最需要被看见的一条，用左侧竖线 + 淡底色，且不用危险色。 */
+[data-role="agent-step"] .step-review-auto {
+  border-left: 2px solid var(--term-accent);
+  background: var(--term-accent-soft);
+  color: var(--term-fg);
+}
+
+/* 问过用户：与确认卡同色系（不是为了警告，只是「这一步经你同意」）。 */
+[data-role="agent-step"] .step-review-confirm {
+  border-left: 2px solid var(--term-warn);
+  background: var(--term-warn-bg);
+  color: var(--term-fg-2);
+}
+
+.step-review-glyph {
+  flex: 0 0 auto;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--term-muted);
+}
+
+.step-review-auto .step-review-glyph {
+  color: var(--term-accent);
+}
+
+.step-review-confirm .step-review-glyph {
+  color: var(--term-warn);
+}
+
+.step-review-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 角标在这一行里只占位：不脱离文档流（不然会浮到卡片外面）。
+   注意必须限定在 `.step-review` 里 —— 确认卡里的角标（[data-role="agent-approval"]
+   那个）是 absolute 定位在卡片右下角的，那条规则一个像素都不能被盖掉。 */
+.step-review [data-role="approval-review"] {
+  position: relative;
+  right: auto;
+  bottom: auto;
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  font-size: 10px;
+  margin-top: -1px;
+}
+
+/* 放大层里的审阅全文（.zoom-review 是 .step-review 的变体）。 */
+.card-zoom-body .zoom-review {
+  display: block;
+  border-top: 0;
+  border-left: 2px solid var(--term-line-2);
+  border-radius: 0;
+  background: transparent;
+  padding: 0 0 0 8px;
+  margin: 8px 0 0;
+  color: var(--term-fg-2);
+}
+
+.zoom-review-head {
+  font-size: 12px;
+  color: var(--term-fg);
+  margin-bottom: 6px;
+}
+
+/* =====================================================================
+ * 卡片分型（0.4.0 需求 9：按命令特征认出读文件 / 看目录 / 搜索 / git / 改文件）
+ *
+ * 用户原话：「ai会话的卡片种类很少，看看还需要加一些什么类型的卡片」
+ * 这里是那张卡的前端一半：服务端仍然只有 run_command / edit_file，卡片种类只由
+ * `app/ui/step-kinds.js` 的 classifyStep() 从命令头认出来，落到卡片的
+ * `data-view` 与 `className: "tool step-view-<view>"` 上。
+ *
+ * 只改三处视觉（卡的范围就这么大，不钺开）：
+ *   1. read：输出区就是代码块（等宽已经在 [data-role="agent-step-out"] 里了，
+ *      这里只把底色/左线定下来，不做行号）；
+ *   2. search：输出上方一行「命中 N 行」；
+ *   3. git diff / git show：`+` 行 .git-add、`-` 行 .git-del。
+ *
+ * 配色规矩：全部走变量，能复用就复用 ——
+ *   .git-add / .git-del **直接复用 .diff-add / .diff-del 同一对变量**
+ *   （--term-ok / --term-danger），与放大层里的 diff 看起来是同一套颜色，
+ *   不新造任何颜色。
+ *
+ * 一条硬约束：本段**不得改动**现有 DOM 结构约定 —— `agent-step-out` /
+ * `agent-step-out-toggle` / `agent-step-cmd` / data-status / data-step-id 一个不动，
+ * 新选择器都限定在 [data-view] 或新增的 .step-* / .git-* 类上。
+ * ===================================================================== */
+
+/* 卡片头的对象名（文件名 / 目录 / 搜索词 / git 子命令）：等宽、可省略，
+   但悬停有完整 title。宽度是弹性的 —— 工具名 + 对象 + 状态三段挤在一行里。 */
+[data-role="agent-step"] .tool-target {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  font-family: var(--term-mono);
+  font-size: 10.5px;
+  color: var(--term-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 分型后卡片左侧一条细线，一眼能分出「看」与「改」（不换底色，卡片框不变）。 */
+[data-role="agent-step"][data-view="read"],
+[data-role="agent-step"][data-view="list"],
+[data-role="agent-step"][data-view="search"],
+[data-role="agent-step"][data-view="git"] {
+  border-left: 2px solid var(--term-line-2);
+}
+[data-role="agent-step"][data-view="edit"] {
+  border-left: 2px solid var(--term-warn);
+}
+
+/* 1. 读文件卡：输出区当代码块看（等宽已继承，这里只管底色不透明、可横向滚动）。 */
+.step-view-read [data-role="agent-step-out"] {
+  background: var(--term-panel-solid);
+  overflow-x: auto;
+}
+
+/* 2. 搜索卡：「命中 N 行」在输出上方，用强调色而不是危险色（命中是结果，不是错误）。 */
+.step-search-count {
+  padding: 4px 8px 4px 30px;
+  border-top: 1px solid var(--term-line);
+  background: var(--term-bg);
+  font-size: 11px;
+  color: var(--term-accent);
+}
+
+/* 3. git diff / git show：+ / - 行上色，颜色与放大层的 .diff-add / .diff-del 同一套。 */
+.git-out {
+  padding: 6px 9px;
+}
+.git-line {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.git-add { color: var(--term-ok); }
+.git-del { color: var(--term-danger); }
+
 /* =====================================================================
  * 终端悬浮球（TASK-FIX17-L2，用户问题清单第 2 条）
  *
- * 一条铁律：**只允许追加**，不许改上面任何一行。本段的选择器全部以
- * `.command-orb` / `.orb-` 开头，不会命中既有元素。
+ * 一条铁律：**只允许追加**，不许改上面任何一行。本段的选择器以
+ * `.command-orb` / `.orb-` 开头（只有两条定位/隐藏规则例外：
+ * `html[data-files-open="true"]`、`[data-role="app"][data-ai-open="true"]`、
+ * `[data-role="main"]:has(...)`，它们只以「后代 .command-orb」结尾，不命中其它元素）。
  *
- * 几何（PRD R2）：
- *   position: fixed + left:50% + translateX(-50%) → 水平居中，且**不参与任何流式布局**
- *   bottom: calc(状态栏高度 + 18px) → 落在状态栏之上，不遮状态栏文字
- *   收起 38×38 圆球；展开 360×40 胶囊；过渡 160ms ease 只动 width/opacity/transform
+ * 几何（0.4.0 起）：
+ *   挂在 `[data-role="main"]` 内、position:absolute + right:16px + bottom:16px
+ *   → 贴**终端区**右下角；`.main` 本身就是定位上下文（position:relative），
+ *     且它是 `overflow:clip`，所以球既不会越出终端区、也永远撑不出滚动条。
+ *   文件面板展开时整体上移 `var(--file-panel-h)`（由 file-panel.js 写在 :root）。
+ *   抽屉展开 / 终端空态时整球隐藏（opacity + visibility + pointer-events 三件套）。
+ *   收起 38×38 圆球；展开 360×40 胶囊；右对齐 → 展开自然向左长，不产生横向滚动。
+ *   过渡 160ms ease 只动 width/opacity（visibility 的延迟见下面的规则）。
  *
  * 三条用户原话（PRD R3）在 CSS 里的落点：
  *   1. 鼠标移上去必定展开 —— 展开只由 [data-state] 决定，与有没有内容无关；
@@ -4233,32 +4686,56 @@ html[data-files-open="true"] [data-role="ai-handle"] {
  * ===================================================================== */
 
 .command-orb {
-  position: fixed;
-  /* 水平居中于**终端区**，不是视口：左侧 rail 固定占 --term-rail-width（48px），
-     `.main`（终端所在格）从 rail 右边开始，所以终端区中心 = 视口中心 + rail/2。
-     只写 left:50% 会偏左 24px（AC1 的 ≤2px 立刻不过），这里把 rail 那一半补上。
-     TASK-FIX17-F2（F-12）：终端右侧又常驻让出了 --term-handle-width（24px），
-     `[data-role="terminal-host"] .terminal-pane` 缩窄后终端区中心再左移一半，
-     所以还要减去把手宽的一半，否则整个浮球比终端实际中心偏右 12px。
-     用 fixed 而不是 absolute：fixed 不参与任何文档流，绝不可能撑出滚动区。 */
-  left: calc(50% + (var(--term-rail-width) - var(--term-handle-width)) / 2);
-  /* 状态栏 26px + 18px 间距：球底边离状态栏还有 18px，展开成 40px 高的胶囊时也不压字。 */
-  bottom: calc(var(--term-statusbar-height) + 18px);
-  transform: translateX(-50%);
-  z-index: 30; /* 状态栏之上、AI 抽屉（30+）/设置（40）之下 */
+  /* 0.4.0：挂进 `[data-role="main"]`（见 app.js 的 mount:），用 absolute 贴终端右下角。
+     `.main` 是 position:relative 的定位上下文，所以 right/bottom 都相对**终端区**算，
+     不再需要「视口中心 + rail/2 - 把手/2」那条折算公式，也不会像 fixed 那样
+     越过状态栏跑到窗口边缘。absolute 参与的是 `.main` 的包含块、不参与文档流，
+     而 `.main` 是 overflow:clip（见 layout.css），永远撑不出横向/纵向滚动条。 */
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 30; /* 终端之上、AI 抽屉（30+）/设置（40）之下 */
   box-sizing: border-box;
   width: 38px;
   height: 38px;
   display: block;
-  /* 只过渡这三样：宽度、不透明度、位移。绝不过渡 height，也不会引起布局位移。 */
-  transition: width 0.16s ease, opacity 0.16s ease, transform 0.16s ease;
+  /* 只过渡宽度 / 不透明度 / visibility。绝不过渡 height，也不会引起布局位移。
+     显示方向 visibility 用 0s（立刻可见），隐藏方向在上面的隐藏规则里改成
+     0.16s 延迟 —— 与 AI 抽屉同款手感：先淡出再摘掉可命中性。 */
+  transition: width 0.16s ease, opacity 0.16s ease, visibility 0s linear 0s;
+  visibility: visible;
   opacity: 0.72;
   /* 关掉纵向滚动：容器永远是 40px 高的定高块，内部不许把自己撑高。 */
   overflow: hidden;
 }
 
-/* 展开态：360×40 胶囊。宽度与高度一起变，但 height 参与的是 fixed 定位元素的
-   自身盒尺寸，不影响文档流（父级是 body，且 fixed 不占位）。 */
+/* 文件面板展开时整体上移让位：面板在 `.main` 内部、贴底部，球不能压在上面。
+   `--file-panel-h` 由 app/ui/file-panel.js 写在 `:root`（applyHeight），
+   兜底 224px = 面板默认高度；收起时回到上面的 16px。 */
+html[data-files-open="true"] .command-orb {
+  bottom: calc(var(--file-panel-h, 224px) + 16px);
+}
+
+/* 抽屉展开时整球隐藏：抽屉盖住终端区，球留在下面既看不到也点不到（还会抢焦点）。
+   `data-ai-open` 已由 app.js 的 applyAiOpen 维护在 `#root[data-role="app"]` 上。 */
+[data-role="app"][data-ai-open="true"] .command-orb {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: width 0.16s ease, opacity 0.16s ease, visibility 0s linear 0.16s;
+}
+
+/* 空态：terminal-host 高度为 0（见下面 :has 那段收折规则），球贴着「没有终端」的画面
+   没有意义。`:has` 不支持的环境退回可见——只是多一个球，不破版。 */
+[data-role="main"]:has(> .terminal-empty:not([hidden])) .command-orb {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: width 0.16s ease, opacity 0.16s ease, visibility 0s linear 0.16s;
+}
+
+/* 展开态：360×40 胶囊。右对齐，所以展开是**向左长**，不会把右侧挤出终端区。
+   宽度/高度只改绝对定位元素自身的盒尺寸，不影响文档流。 */
 .command-orb[data-state="open"],
 .command-orb[data-state="open-muted"] {
   width: 360px;
@@ -4420,240 +4897,119 @@ html[data-files-open="true"] [data-role="ai-handle"] {
 }
 
 /* =====================================================================
- * 浮层确认卡（TASK-FIX17-L3，用户问题清单第 3 条）
+ * 气泡列（0.4.0 需求 4/5：抽屉收起时 AI 过程贴终端右侧显示）
  *
- * 一条铁律：**只允许追加**，不许改上面任何一行。本段选择器全部以
- * `.approval-popover` / `.ap-` 开头，不会命中既有元素。
+ * 一条铁律：**只允许追加**，不许改上面任何一行。本段选择器以
+ * `.agent-bubbles` / `.agent-bubble` / `.bubble-` 开头（只有三条定位/隐藏规则例外：
+ * `html[data-files-open="true"]`、`[data-role="app"][data-ai-open="true"]`、
+ * `[data-role="main"]:has(...)`，它们只以「后代 .agent-bubbles」结尾，不命中其它元素）。
  *
- * 几何（PRD R3）：
- *   position: fixed + left:50% + translateX(-50%) → 水平居中、不参与流式布局；
- *   bottom: 96px = 浮球 44px + 球高 38px + 14px 间距 → 卡片始终在浮球**上方**，
- *   任何窗口尺寸都不压球、不压状态栏；
- *   width: min(400px, 100vw - 24px) → 窄窗时左右各留 12px，绝不横向溢出；
- *   max-height: min(50vh, 420px) + 内部滚动 → 长命令 / 长文案不把卡片顶出视口。
+ * 几何：
+ *   挂在 `[data-role="main"]` 内的挂载点里、position:absolute + right:16px
+ *   → 贴**终端区**右侧；`.main` 本身就是定位上下文（position:relative）
+ *   且 `overflow:clip`，所以气泡列既不会越出终端区、也撑不出滚动条。
+ *   bottom = 16px + 38px（悬浮球高）+ 10px → 正好落在球的上方，不压球。
+ *   文件面板展开时整体上移 `var(--file-panel-h)`（由 file-panel.js 写在 :root）。
+ *   抽屉展开 / 终端空态 / 没有可看的内容时整列隐藏。
  *
- * 层级：球是 30，卡是 35（卡必须能被点到，球不能压住卡），抽屉是 30/32 —— 抽屉
- * 打开时卡片本来就隐藏（R2），所以 35 不会盖住抽屉内容。
+ * 宽度是硬要求：静止 25%（四分之一终端宽，不挡终端正文），只有鼠标移上去或
+ * 键盘焦点进来才放大到 60%；**不许**用 min-width 把它撑超过 25%。
+ * 正文默认只给三行（-webkit-line-clamp），展开时才看全文 —— 需求 5 的「收起」。
  *
- * 颜色全部走变量（F 批规矩：本段不许出现任何颜色字面量）：
- *   底色 --term-panel-solid / 边框 --term-line-3（实测 ≥3:1，--term-line-2 只有 1.85/2.12）/ 标题 --term-fg /
- *   正文 --term-fg-2 / 次要 --term-muted / 角标四态复用 --term-ok|warn|danger|dim。
+ * 交互口径：整列 pointer-events:none，只有气泡自己 auto —— 空白区不吞终端的点击。
+ *
+ * 颜色全部走变量 + color-mix 半透明（本段不许出现任何颜色字面量）：
+ *   底色 --term-panel-solid / 边框 --term-line-3 / 人的话 --term-selection + --term-focus /
+ *   确认 --term-warn / 出错 --term-danger / 成功 --term-ok / 文字 --term-fg--term-fg-2--term-muted。
  * ===================================================================== */
 
-.approval-popover {
-  position: fixed;
-  /* 与浮球同一个水平基准：终端区中心 = 视口中心 + (rail - 把手宽)/2
-     （见 L2 的 .command-orb；TASK-FIX17-F2 F-12 把把手让位带也算进来了）。 */
-  left: calc(50% + (var(--term-rail-width) - var(--term-handle-width)) / 2);
-  /* 96px = 浮球底距（状态栏 26 + 18）+ 球高 38 + 间距 14。 */
-  bottom: 96px;
-  transform: translateX(-50%);
-  z-index: 35;
+.agent-bubbles {
+  position: absolute;
+  right: 16px;
+  bottom: calc(16px + 38px + 10px);
+  z-index: 29;
   box-sizing: border-box;
-  width: min(400px, calc(100vw - 24px));
-  max-height: min(50vh, 420px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  width: 25%;
+  max-height: calc(100% - 110px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  border: 1px solid var(--term-line-3);
-  border-radius: var(--term-radius-lg);
-  background: var(--term-panel-solid);
-  box-shadow: 0 10px 30px var(--term-shadow);
-  color: var(--term-fg-2);
-  font-size: 12px;
-  line-height: 1.6;
+  padding: 2px;
+  pointer-events: none;
+  transition: width 0.14s ease;
 }
+.agent-bubbles:hover,
+.agent-bubbles:focus-within { width: 60%; }
+html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 224px) + 16px + 38px + 10px); }
+[data-role="app"][data-ai-open="true"] .agent-bubbles,
+[data-role="main"]:has(> .terminal-empty:not([hidden])) .agent-bubbles,
+.agent-bubbles[data-visible="false"] { display: none; }
 
-.approval-popover[hidden] {
-  display: none;
-}
-
-/* 头部：风险角标 + 标题 + 队列条数。 */
-.approval-popover .ap-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+.agent-bubble {
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--term-line-3) 70%, transparent);
+  background: color-mix(in srgb, var(--term-panel-solid) 78%, transparent);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
   font-size: 11.5px;
-  font-weight: 600;
+  line-height: 1.55;
+  color: var(--term-fg-2);
+  pointer-events: auto;
+  overflow-wrap: anywhere;
+}
+.agent-bubble[data-kind="human"] {
+  background: color-mix(in srgb, var(--term-selection) 72%, transparent);
+  border-color: color-mix(in srgb, var(--term-focus) 45%, transparent);
   color: var(--term-fg);
 }
+.agent-bubble[data-kind="approval"] { border-color: color-mix(in srgb, var(--term-warn) 48%, transparent); }
+.agent-bubble[data-kind="error"] { border-color: color-mix(in srgb, var(--term-danger) 48%, transparent); }
+.agent-bubble[data-status="failed"] .bubble-glyph,
+.agent-bubble[data-status="denied"] .bubble-glyph,
+.agent-bubble[data-status="skipped"] .bubble-glyph { color: var(--term-danger); }
+.agent-bubble[data-status="done"] .bubble-glyph { color: var(--term-ok); }
+.agent-bubble[data-status="awaiting"] .bubble-glyph { color: var(--term-warn); }
 
-.approval-popover .ap-risk {
-  display: inline-flex;
+.bubble-head {
+  display: flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  border: 1px solid var(--term-line-3);
-  background: var(--term-panel-2);
-  color: var(--term-dim);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.approval-popover .ap-risk-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-/* 四态与抽屉角标同一套语义（data-review 值不许改名）。 */
-.approval-popover .ap-risk[data-review="ok"] {
-  color: var(--term-ok);
-  border-color: var(--term-ok);
-  background: var(--term-ok-soft);
-}
-
-.approval-popover .ap-risk[data-review="caution"] {
-  color: var(--term-warn);
-  border-color: var(--term-warn);
-  background: var(--term-warn-soft);
-}
-
-.approval-popover .ap-risk[data-review="danger"] {
-  color: var(--term-danger);
-  border-color: var(--term-danger);
-  background: var(--term-danger-soft);
-}
-
-.approval-popover .ap-risk[data-review="none"] {
-  color: var(--term-dim);
-  border-color: var(--term-line-3);
-  background: var(--term-panel-2);
-}
-
-.approval-popover .ap-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  color: var(--term-fg);
-}
-
-.approval-popover .ap-count {
-  flex: 0 0 auto;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--term-line-3);
+  margin-bottom: 2px;
   color: var(--term-muted);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.approval-popover .ap-count[hidden] {
-  display: none;
-}
-
-/* 命令行：等宽 + 横向滚动，**不折行**（折行会把一条命令读成两条）。 */
-.approval-popover .ap-command {
-  display: block;
-  margin: 0;
-  padding: 6px 8px;
-  border-radius: 5px;
-  border: 1px solid var(--term-line-3);
-  background: var(--term-bg);
-  font-family: var(--term-mono);
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--term-fg-2);
-  white-space: pre;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  user-select: all;
-}
-
-/* 两段人话（「要做什么」/「执行后会怎样」）。 */
-.approval-popover .ap-section {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.approval-popover .ap-label {
-  color: var(--term-muted);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
 }
-
-.approval-popover .ap-why,
-.approval-popover .ap-effect {
+.bubble-who { color: var(--term-dim); }
+.bubble-glyph { font-family: var(--term-mono); }
+.bubble-tag { color: var(--term-warn); font-weight: 600; }
+.bubble-body {
   margin: 0;
-  color: var(--term-fg-2);
-  font-size: 11.5px;
-  line-height: 1.65;
-  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
-
-/* 「执行后会怎样」是用户最要看的一句：给一层浅底把它和命令区分开。 */
-.approval-popover .ap-effect {
-  padding: 5px 8px;
+/* 收起：只给三行，鼠标移到气泡列上才展开全文（需求 5）。 */
+.agent-bubbles:not(:hover):not(:focus-within) .bubble-body {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.bubble-actions { display: flex; gap: 4px; margin-top: 5px; }
+.bubble-btn {
+  padding: 2px 8px;
   border-radius: 5px;
-  border: 1px dashed var(--term-line-3);
+  border: 1px solid var(--term-line-3);
   background: var(--term-panel-2);
-}
-
-/* risk=null 且 judge 说了原因时才出现的一行（danger 三态不许被它覆盖）。 */
-.approval-popover .ap-reason {
-  margin: 0;
-  padding: 4px 8px;
-  border-radius: 5px;
-  border: 1px dashed var(--term-line-3);
-  background: var(--term-warn-bg);
-  color: var(--term-warn);
+  color: var(--term-fg-2);
+  font: inherit;
   font-size: 11px;
-  line-height: 1.6;
+  cursor: pointer;
 }
-
-.approval-popover .ap-reason[hidden] {
-  display: none;
-}
-
-/* 按钮：主（执行）/ 次（拒绝）/ 第三（本会话都允许）。 */
-.approval-popover .ap-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 2px;
-}
-
-.approval-popover .ap-actions button {
-  font-size: 11.5px;
-  padding: 3px 10px;
-  border-radius: 5px;
-}
-
-.approval-popover [data-role="popover-approve"] {
-  background: var(--term-ok-soft);
-  border-color: var(--term-ok);
-  color: var(--term-fg);
-  font-weight: 600;
-}
-
-.approval-popover [data-role="popover-reject"] {
-  border-color: var(--term-line-3);
-  color: var(--term-muted);
-}
-
-.approval-popover [data-role="popover-approve-rest"] {
-  border-color: var(--term-line-3);
-}
-
-/* 窄窗：卡片贴视口内边，仍然在浮球上方。 */
-@media (max-width: 420px) {
-  .approval-popover {
-    width: calc(100vw - 24px);
-  }
-}
-
-/* 减少动态效果偏好：本段本来没有过渡，这里显式声明保持与全站一致。 */
-@media (prefers-reduced-motion: reduce) {
-  .approval-popover {
-    box-shadow: 0 4px 14px var(--term-shadow);
-  }
-}
+.bubble-btn:hover { background: var(--term-raise); color: var(--term-fg); }
+.bubble-btn[data-role="bubble-approve"] { border-color: color-mix(in srgb, var(--term-ok) 50%, transparent); color: var(--term-ok); }

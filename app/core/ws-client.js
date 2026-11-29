@@ -12,6 +12,17 @@ export const STALE_TOKEN_MARK = "mt_token_reload";
 const PROBE_TIMEOUT_MS = 3000;
 
 /**
+ * 断线期间允许排队的帧类型（0.4.0 需求 6）。
+ *
+ * 为什么只排这几个：`pty.input`（每一次敲键）绝不能补发 —— 重连后把断线期间
+ * 敲的字符一股脑灌进终端，等于在用户看不见的时候执行他当时以为没生效的输入。
+ * 只有「用户明确按下的、丢了他就得重来一遍」的动作才排队：开任务、答复审批、停止。
+ */
+export const QUEUEABLE_FRAME_TYPES = new Set(["agent.run", "agent.approve", "agent.stop"]);
+/** 队列上限：断线很久时不让内存无限长（超了丢最旧的，并上报）。 */
+export const SEND_QUEUE_MAX = 40;
+
+/**
  * 重连到第 N 次失败时该做什么（纯函数，不读全局）。
  *
  * - "probe"：用旧口令请求一次 /api/health；
@@ -52,6 +63,9 @@ export default function createWsClient(options) {
   // 当前是否有一个 /api/health 探测在途。只在 finally 里复位：
   // 宿主重启期间服务可能还没起来，探测失败绝不能锁死后续探测和自动刷新。
   let inFlight = false;
+  /** 断线期间攒下的关键帧（只在 open 时按顺序补发一次）。 */
+  const outbox = [];
+  let outboxDropped = 0;
 
   // 刷新标记是否已经在当前 URL 里（search 或完整 href 任一命中都算）。
   function hasStaleMark() {
@@ -193,6 +207,23 @@ export default function createWsClient(options) {
       attempt = 0;
       // 连上了就重新开始：下次断线再探一轮口令。
       inFlight = false;
+      // 断线期间攒下的关键帧：先补发再通知 open，保证 app.js 的 open 处理
+      // （pty 认领 / agent.attach）排在补发之后，顺序与服务端预期一致。
+      if (outbox.length > 0) {
+        const pending = outbox.splice(0, outbox.length);
+        for (const frame of pending) {
+          try {
+            ws.send(JSON.stringify(frame));
+          } catch {
+            // 单条发不出去不能吞掉后面的：重新排队，下次 open 再试。
+            outbox.push(frame);
+          }
+        }
+      }
+      if (outboxDropped > 0) {
+        onStatus({ state: "open", droppedFrames: outboxDropped });
+        outboxDropped = 0;
+      }
       onStatus({ state: "open" });
     });
 
@@ -222,13 +253,25 @@ export default function createWsClient(options) {
   }
 
   function send(frame) {
-    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-    try {
-      socket.send(JSON.stringify(frame));
-      return true;
-    } catch {
-      return false;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      try {
+        socket.send(JSON.stringify(frame));
+        return true;
+      } catch {
+        // 往下走：按是否能排队处理。
+      }
     }
+    if (frame && typeof frame.type === "string" && QUEUEABLE_FRAME_TYPES.has(frame.type)) {
+      if (outbox.length >= SEND_QUEUE_MAX) {
+        outbox.shift();
+        outboxDropped += 1;
+      }
+      outbox.push(frame);
+      // 返回 true 语义：「这个请求已经被接收，会在连上后发出去」——
+      // app.js 靠它决定要不要提示用户「没发出去」，排队成功就不该提示。
+      return true;
+    }
+    return false;
   }
 
   function retryNow() {
@@ -245,6 +288,8 @@ export default function createWsClient(options) {
 
   function close() {
     closedByUs = true;
+    // closedByUs = true 之后不许再补发：断线期间攒的帧跟着这次「彻底停止」一起丢掉。
+    outbox.length = 0;
     if (retryTimer) {
       clearTimeout(retryTimer);
       retryTimer = null;
@@ -259,5 +304,13 @@ export default function createWsClient(options) {
     }
   }
 
-  return { connect, send, retryNow, close, isOpen: () => Boolean(socket && socket.readyState === WebSocket.OPEN) };
+  return {
+    connect,
+    send,
+    retryNow,
+    close,
+    isOpen: () => Boolean(socket && socket.readyState === WebSocket.OPEN),
+    /** 只读探针：断线期间已排队的关键帧条数（测试与调试用）。 */
+    outboxSize: () => outbox.length,
+  };
 }

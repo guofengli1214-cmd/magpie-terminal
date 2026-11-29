@@ -155,14 +155,19 @@
   /* V4-E：抽屉改成覆盖式，宽度只影响抽屉自身，不再参与主网格。 */
   --term-drawer-width: 0px;
   --term-drawer-open-width: 384px;
+  /* 0.4.0：右缘竖条把手（24×78）与 24px 让位带已取消，把手改成终端
+     右上角 28×28 的浮动图标（尺寸写在 layout.css，不再需要令牌）。
+     只留 --term-handle-width：浮球与确认卡还拿它算终端区中心（它们的断言在
+     command-orb / approval-popover 两条测试里钉死了这个公式），删了它们会偏 12px。
+     --term-handle-height / --term-handle-hit 已无人引用，一并删除。 */
   --term-handle-width: 24px;
-  --term-handle-height: 78px;
   /* V4-E：标签条 / 状态栏 / 抽屉边线 / 悬浮层用色。 */
   --term-tabbar-height: 40px;
   --term-statusbar-height: 26px;
+  /* 0.4.0：AI 图标按钮 / 空态主机条统一用的中号圆角（与 --term-radius-lg 分开，
+     因为按钮是小控件，8px 在 28px 盒子里会看起来过圆）。 */
+  --term-radius-md: 7px;
   --term-radius-lg: 8px;
-  /* 把手的点击热区：与视觉同宽 24px（取消隐形外扩，避免盖住终端最右一列）。 */
-  --term-handle-hit: 24px;
   --term-toast-width: 340px;
 
   /* ---- 终端 ANSI 16 色（浅色主题一套） --------------------------------

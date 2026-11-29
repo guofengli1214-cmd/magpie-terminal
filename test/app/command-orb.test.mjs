@@ -6,6 +6,7 @@
 //   * 三条用户原话的行为分支还在（必定展开 / 有内容不收回只降透明度 / 发送不开抽屉）
 //   * 与抽屉共用同一条发送链路（不是自己拼 agent.run 帧）
 //   * CSS 段只追加、只用变量、没有颜色字面量
+//   * 定位：absolute + 终端右下角 16px，随文件面板上移，抽屉/空态隐藏
 //   * 常量只抽不改（EMPTY_QUESTION_TEXT / BLOCKED_PENDING_TEXT 与抽屉同一句）
 //
 // 行为验证交给 scripts/probe-orb.mjs（真 Chrome + CDP）。
@@ -30,8 +31,8 @@ const CONSTANTS_JS = await read("app/core/constants.js");
 const COMPONENTS_CSS = await read("app/styles/components.css");
 const DRAWER_JS = await read("app/ui/ai-drawer.js");
 
-/** TASK-FIX17-L3 的段头（浮层确认卡）；用作球段的结束边界。 */
-const L3_SECTION_MARKER = "/* =====================================================================\n * 浮层确认卡";
+/** 0.4.0 的段头（气泡列）；用作球段的结束边界。 */
+const L3_SECTION_MARKER = "/* =====================================================================\n * 气泡列";
 
 /** 去掉注释与空行，只在真代码里断言（不匹配说明文字）。 */
 const code = (source) =>
@@ -209,22 +210,28 @@ test("R7：CSS 段只追加在文件末尾，选择器全以 .command-orb / .orb
   const marker = "/* =====================================================================\n * 终端悬浮球";
   const start = COMPONENTS_CSS.indexOf(marker);
   assert.ok(start > 0, "「终端悬浮球」段必须存在");
-  // TASK-FIX17-L3：悬浮球的**下一条**组件段是浮层确认卡（同样只许追加在末尾）。
+  // 0.4.0：悬浮球的**下一条**组件段是气泡列（同样只许追加在末尾）。
   // 所以这里改成「从球段到下一个段头为止」——既保住原意（球段还是完整一段、
   // 里面不许有会命中既有元素的选择器），也不禁止后面再追加新段。
   const next = COMPONENTS_CSS.indexOf(L3_SECTION_MARKER, start + marker.length);
   const tail = next > 0 ? COMPONENTS_CSS.slice(start, next) : COMPONENTS_CSS.slice(start);
-  // 球段之后再没有别的段（= 球段确实是紧接在 L3 段之前的最后一段）。
-  assert.ok(
-    next > 0 || !tail.slice(0, tail.length - 1).includes("/* ====================================================================="),
-    "悬浮球段之后出现了未登记的段（新增段要先在本测试里登记）",
-  );
+  // 球段之后只允许登记过的新段（气泡列）：气泡段必须确实紧接在球段之后。
+  assert.ok(next > 0, "悬浮球段之后出现了未登记的段（新增段要先在本测试里登记）");
   const selectors = [...tail.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/(^|\})\s*([^{}@]+)\{/g)].map((m) =>
     m[2].trim(),
   );
   assert.ok(selectors.length >= 15, `选择器数量异常：${selectors.length}`);
   for (const selector of selectors) {
-    const ok = /^(\.command-orb|\.orb-)/.test(selector) || /^@media/.test(selector);
+    // 0.4.0：球改成 absolute 挂在 `[data-role="main"]` 里，定位/让位/隐藏三条规则
+    // 必须由祖先与状态属性驱动（html[data-files-open] / [data-role="app"][data-ai-open]
+    // / [data-role="main"]:has(...)），所以白名单额外放行这三个前缀。
+    // 其它前缀仍然禁止 —— 不许借此把无关规则塞进球段。
+    const ok =
+      /^(\.command-orb|\.orb-)/.test(selector) ||
+      /^@media/.test(selector) ||
+      /^html\[/.test(selector) ||
+      /^\[data-role="app"\]/.test(selector) ||
+      /^\[data-role="main"\]/.test(selector);
     assert.ok(ok, `新段里出现了会命中既有元素的选择器：${selector}`);
   }
 });
@@ -232,17 +239,40 @@ test("R7：CSS 段只追加在文件末尾，选择器全以 .command-orb / .orb
 test("R7：收起 38px / 展开 360px / open-muted 只降 opacity 不收回宽度", () => {
   const rootBlock = blockOf(CSS_STRIPPED, ".command-orb");
   assert.ok(rootBlock.length > 0, "缺少 .command-orb 规则");
-  assert.match(rootBlock, /position:\s*fixed/);
-  assert.match(
-    rootBlock,
-    /left:\s*calc\(50% \+ \(var\(--term-rail-width\) - var\(--term-handle-width\)\) \/ 2\)/,
-    "必须居中于终端区（视口中心 + rail/2 - 把手带/2），否则 AC1 会偏 12px（TASK-FIX17-F2 F-12）",
+  // 0.4.0：定位改 absolute + 右下角（挂在 `[data-role="main"]` 内，贴终端右下角）。
+  // 旧的 fixed + 居中公式（left: calc(50% + …) / translateX(-50%)）作废：
+  // fixed 会越过状态栏跑出终端区，也不跟文件面板让位。
+  assert.match(rootBlock, /position:\s*absolute/);
+  assert.match(rootBlock, /right:\s*16px/);
+  assert.match(rootBlock, /bottom:\s*16px/);
+  assert.equal(/position:\s*fixed/.test(rootBlock), false, "球不许再按视口定位（会越过状态栏）");
+  assert.equal(
+    /translateX\(-50%\)/.test(rootBlock),
+    false,
+    "右对齐后不再需要 translateX(-50%) 的居中位移",
   );
-  assert.match(rootBlock, /transform:\s*translateX\(-50%\)/);
   assert.match(rootBlock, /width:\s*38px/);
   assert.match(rootBlock, /opacity:\s*0\.72/);
-  assert.match(rootBlock, /transition:\s*width 0\.16s ease, opacity 0\.16s ease, transform 0\.16s ease/);
-  assert.match(rootBlock, /bottom:\s*calc\(var\(--term-statusbar-height\) \+ 18px\)/);
+
+  // 文件面板展开时整体上移让位：底边 = 面板高（兜底 224px）+ 16px。
+  const filesOpenBlock = blockOf(CSS_STRIPPED, 'html[data-files-open="true"] .command-orb');
+  assert.ok(filesOpenBlock.length > 0, "缺少文件面板展开时的让位规则");
+  assert.match(
+    filesOpenBlock,
+    /bottom:\s*calc\(var\(--file-panel-h, 224px\) \+ 16px\)/,
+    "必须整球上移一个面板高度，否则球会压在文件面板上",
+  );
+
+  // 抽屉展开 / 终端空态：两条隐藏规则（三件套齐了才算真隐藏）。
+  const hiddenBlocks = [
+    blockOf(CSS_STRIPPED, '[data-role="app"][data-ai-open="true"] .command-orb'),
+    blockOf(CSS_STRIPPED, '[data-role="main"]:has(> .terminal-empty:not([hidden])) .command-orb'),
+  ];
+  for (const block of hiddenBlocks) {
+    assert.ok(block.length > 0, "缺少隐藏规则（抽屉展开 / 终端空态）");
+    assert.match(block, /visibility:\s*hidden/);
+    assert.match(block, /pointer-events:\s*none/);
+  }
 
   const openBlock = blockOf(CSS_STRIPPED, '.command-orb[data-state="open"],\n.command-orb[data-state="open-muted"]');
   assert.ok(openBlock.length > 0, "缺少展开态规则（open / open-muted 共用同一组宽度）");
@@ -272,8 +302,20 @@ test("R7：颜色只用既有变量，段里没有任何颜色字面量", () => 
   );
 });
 
-test("R7：新段不参与布局流（fixed 不占位，不含 position:absolute 的根）", () => {
+test("R7：新段不参与布局流（absolute 挂在 .main 内、不撑开文档）", () => {
   const rootBlock = blockOf(CSS_STRIPPED, ".command-orb");
-  assert.equal(/position:\s*absolute/.test(rootBlock), false, "根节点必须是 fixed（不许 absolute 撑开文档）");
-  assert.match(rootBlock, /z-index:\s*30/, "层级：状态栏之上、抽屉/设置之下");
+  // 0.4.0：从 fixed 改成 absolute —— 包含块换成 `[data-role="main"]`（position:relative，
+  // 且 overflow:clip），所以既不参与文档流、也永远撑不出滚动条。
+  assert.match(rootBlock, /position:\s*absolute/, "球挂在 .main 内，必须是 absolute");
+  assert.match(rootBlock, /z-index:\s*30/, "层级：终端之上、抽屉/设置之下");
+});
+
+test("R7：接线 —— app.js 的 createCommandOrb 显式传 mount（挂在终端区内）", () => {
+  // 位置全靠 CSS 的 absolute + right/bottom，所以必须挂在 `[data-role="main"]`
+  // （或回落 terminalHost）里；留在 document.body 上会退化成「相对视口」的旧行为。
+  assert.match(
+    APP_CODE,
+    /createCommandOrb\(\{[\s\S]{0,600}?mount:\s*(mainHost|terminalHost)/,
+    "createCommandOrb 必须显式传 mount: mainHost（mainHost 缺失时回落 terminalHost）",
+  );
 });

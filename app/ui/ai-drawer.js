@@ -28,6 +28,10 @@
 // Node 里是文件系统根，会 ENOENT。
 import { renderMarkdown } from "../vendor/markdown/markdown.js";
 
+// 0.4.0 需求 9：按命令特征给工具卡分型（读文件 / 看目录 / 搜索 / git / 改文件 / 跑命令）。
+// 纯函数模块，零 DOM 依赖 —— 所以 `node --test` 能直接 import 它做行为断言。
+import { classifyStep } from "./step-kinds.js";
+
 // V4-E：输入框拖拽高度持久化 key（逐字固定）。
 const COMPOSER_HEIGHT_KEY = "magpie.term.composerHeight";
 const COMPOSER_LINE_HEIGHT = 19.375;
@@ -126,6 +130,159 @@ function formatDuration(ms) {
   return `${Math.round(seconds)}s`;
 }
 
+/**
+ * 把「两种来源的审阅数据」归一化成同一个视图对象（0.4.0 需求 10）。
+ *
+ * 为什么要它：审阅结论现在有两处要画 ——
+ *   ① 待确认卡（approval）上的字段名：`risk / effect / confirmWhy / reviewReason / reviewModel / reversible`；
+ *   ② 已执行步骤的 `step.review`：`risk / effect / reason / decision / tier / forcedBy / hit / justification / reviewModel / reversible`。
+ * 两者字段名不同，但用户看到的是同一件事。归一化后 `buildReviewMark` 只认一套名字，
+ * 确认卡的行为一个字都不变。
+ *
+ * 注：step.review 里**没有** `confirmWhy`，不要凭空造；它的「为什么」在 `reason` 里。
+ * 全部字段都可能是 null / 缺失，一律容错。
+ */
+function toReviewView(source) {
+  const input = source && typeof source === "object" ? source : {};
+  // step.review 走 `reason`；approval 走 `confirmWhy` / `reviewReason`。
+  // 顺序：confirmWhy → reason → reviewReason（第一个非空字符串胜）。
+  const reason = pickStr(input.reason);
+  const confirmWhy = pickStr(input.confirmWhy) || reason || pickStr(input.reviewReason);
+  const decision =
+    input.decision === "auto" || input.decision === "confirm"
+      ? input.decision
+      : // 旧数据只有 decision 不准的情况：拿不到就 none，不猜。
+        null;
+  return {
+    risk: ["safe", "caution", "danger"].includes(input.risk) ? input.risk : null,
+    effect: pickStr(input.effect) || null,
+    confirmWhy: confirmWhy || null,
+    // tooltip 里 risk=null 的分支靠它说真话（「judge 说的原因」）。
+    reviewReason: pickStr(input.reviewReason) || reason || null,
+    reviewModel: pickStr(input.reviewModel) || null,
+    reversible: typeof input.reversible === "boolean" ? input.reversible : null,
+    justification: pickStr(input.justification) || null,
+    decision,
+    tier: pickStr(input.tier) || null,
+    forcedBy: pickStr(input.forcedBy) || null,
+    hit: pickStr(input.hit) || null,
+  };
+}
+
+/** 空串 / null / undefined / 非字符串一律当「没有」（不许把 null 显示成文字）。 */
+function pickStr(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * 已执行步骤的审阅一句话（0.4.0 需求 10 的重点）。
+ *
+ * 三种情况分开说，**不许混成一句「已放行」**：
+ *   ① AI 自己判的自动放行（decision=auto，没有 forcedBy）→ 说明「为什么没问你」；
+ *   ② 用户点过「剩下的都自动执行」（forcedBy=autoRest）→ 说清这一条属于那个授权范围；
+ *   ③ 问过用户（decision=confirm）→ 说「问过你」。
+ * reason 为空就如实说没有记录，不许编理由。
+ */
+function reviewHeadline(review) {
+  const view = toReviewView(review);
+  const why = view.reviewReason;
+  if (view.decision === "confirm") {
+    return why ? `问过你：${why}` : "问过你，但没记录原因";
+  }
+  // 用户点过「剩下的都自动执行」：这是他自己的授权，不用说成 AI 的判断；
+  // 但要说清这一条确实落在这个范围里（所以没再问你）。
+  if (view.forcedBy === "autoRest") {
+    return "按你的「剩下的都自动执行」，放行了这一条";
+  }
+  if (view.decision === "auto") {
+    return why ? `AI 自己放行了：${why}` : "AI 自己放行了，但没有记录理由";
+  }
+  // decision 缺失：不知道是自动放行还是问过你，**不许猜**（猜成自动放行
+  // 等于把“问过你”说成“没问你”，那是最坏的一种错）。
+  return why ? `审阅结论：${why}（没记是自动放行还是问过你）` : "这一步的审阅结论没记全";
+}
+
+/** 放大层里的完整判定（人话，不暴露 tier / guardOk / aligned 这类内部字段）。 */
+function reviewDecisionText(review) {
+  const view = toReviewView(review);
+  if (view.decision === "confirm") return "问过你才执行（没有自动放行）";
+  if (view.forcedBy === "autoRest") return "按你的授权自动执行（属于「剩下的都自动执行」的范围）";
+  if (view.decision === "auto") return "AI 自己放行，没问你";
+  return "没记录是自动放行还是问过你";
+}
+
+/**
+ * 把服务端 `diff` 对象画成行（0.4.0 需求 8/9）。
+ *
+ * 服务端 H 卡给的形状：`{hunks:[{op:"ctx"|"add"|"del", oldLine, newLine, text}], added, removed, truncated}`。
+ * **任何字段缺失都不许抛**：老服务端 / 老会话文件里没有这些字段，卡片必须照常显示。
+ */
+function buildDiffBlock(diff) {
+  const box = el("div", { "data-role": "agent-diff", className: "agent-diff" });
+  const hunks = diff && Array.isArray(diff.hunks) ? diff.hunks : [];
+  if (hunks.length === 0) {
+    box.appendChild(el("div", { className: "diff-empty" }, "这一处改动没有可显示的差异。"));
+    return box;
+  }
+  const head = el("div", { className: "diff-head" });
+  const added = Number(diff.added) || 0;
+  const removed = Number(diff.removed) || 0;
+  head.append(el("span", { className: "diff-add-count" }, `+${added}`), el("span", { className: "diff-del-count" }, `−${removed}`));
+  if (diff.truncated === true) head.append(el("span", { className: "diff-note" }, "（太长，已截断）"));
+  box.appendChild(head);
+  const pre = el("pre", { className: "diff-body" });
+  for (const hunk of hunks) {
+    if (!hunk || typeof hunk !== "object") continue;
+    const op = hunk.op === "add" ? "add" : hunk.op === "del" ? "del" : "ctx";
+    const sign = op === "add" ? "+" : op === "del" ? "-" : " ";
+    const text = typeof hunk.text === "string" ? hunk.text : "";
+    pre.appendChild(el("span", { className: `diff-line diff-${op}` }, `${sign} ${text}`));
+    pre.appendChild(document.createTextNode("\n"));
+  }
+  box.appendChild(pre);
+  return box;
+}
+
+/**
+ * 这张卡是不是「按行上色的 git 输出」（git diff / git show）。
+ * 0.4.0 需求 9：只是渲染方式的开关，不引入任何服务端概念。
+ */
+function isGitDiffView(view) {
+  return view && view.view === "git" && (view.subject === "diff" || view.subject === "show");
+}
+
+/** 输出里非空行的条数（搜索卡的「命中 N 行」；空行不算命中）。 */
+function countOutputLines(output) {
+  if (typeof output !== "string" || output.length === 0) return 0;
+  return output.split("\n").filter((line) => line.trim().length > 0).length;
+}
+
+/**
+ * git diff / git show 的输出：逐行建节点，`+` 行加 .git-add、`-` 行加 .git-del，
+ * 其它行原色。**不用 innerHTML**（输出是命令回显，绝不能当 HTML 解释）。
+ *
+ * 外层容器沿用 `data-role="agent-step-out"` + `.tool-out`：折叠/展开那套一点没变，
+ * `data-collapsed` 仍然由调用方按 expandedSteps 设。
+ */
+function buildGitOutputLines(output) {
+  const box = el("pre", { "data-role": "agent-step-out", className: "tool-out git-out" });
+  const text = typeof output === "string" ? output : String(output);
+  for (const line of text.split("\n")) {
+    let className = "git-line";
+    if (line.startsWith("+")) className = "git-line git-add";
+    else if (line.startsWith("-")) className = "git-line git-del";
+    box.appendChild(el("div", { className }, line));
+  }
+  return box;
+}
+
+/**
+ * 只为测试导出（`node --test` 里没有 jsdom，但 buildDiffBlock 是纯 DOM 构造 + 只读字段，
+ * 用一份最小 fake document 就能**真跑**「字段缺失不许抛」那条断言）。
+ * 浏览器运行时不使用这个导出。
+ */
+export { buildDiffBlock, toReviewView, reviewHeadline, reviewDecisionText, buildGitOutputLines, countOutputLines };
+
 export default function createAiDrawer(elements) {
   const host = elements.host;
   const agentStore = elements.agentStore;
@@ -182,6 +339,10 @@ export default function createAiDrawer(elements) {
   let sessionsSub = null;
   let ctxBar = null;
   let newButton = null;
+  /** 放大视图（0.4.0 需求 9）：点任意卡片右上角的「放大」把完整内容铺到抽屉中央。 */
+  let zoomLayer = null;
+  let zoomTitle = null;
+  let zoomBody = null;
 
   /* ---------------- 结构 ---------------- */
 
@@ -323,6 +484,62 @@ export default function createAiDrawer(elements) {
     composerBox.append(grow, input);
     composerEl.append(topbar, modelMenu, composerBox);
     host.appendChild(composerEl);
+
+    // 卡片放大层：挂在抽屉根节点 host 上（不是 document.body —— 抽屉一关它就会留在屏幕上）。
+    // 必须放在 buildShell 末尾：buildShell 开头 host.textContent = "" 会清掉一切。
+    zoomLayer = el("div", {
+      "data-role": "agent-card-zoom",
+      className: "card-zoom",
+      role: "dialog",
+      "aria-modal": "true",
+      hidden: "",
+    });
+    const zoomBox = el("div", { className: "card-zoom-box" });
+    const zoomHead = el("div", { className: "card-zoom-head" });
+    zoomTitle = el("span", { className: "card-zoom-title", "data-role": "card-zoom-title" }, "");
+    const zoomClose = el("button", { type: "button", className: "card-zoom-close", "aria-label": "关闭" }, "✕");
+    zoomClose.addEventListener("click", () => closeZoom());
+    zoomHead.append(zoomTitle, zoomClose);
+    zoomBody = el("div", { className: "card-zoom-body", "data-role": "card-zoom-body" });
+    zoomBox.append(zoomHead, zoomBody);
+    zoomLayer.appendChild(zoomBox);
+    zoomLayer.addEventListener("click", (event) => {
+      // 点遮罩关闭；点内容不关（用户要在里面滚动/选文字）。
+      if (event.target === zoomLayer) closeZoom();
+    });
+    host.appendChild(zoomLayer);
+  }
+
+  /* ---------------- 卡片放大（0.4.0 需求 9） ---------------- */
+
+  function openZoom(title, nodes) {
+    if (!zoomLayer) return;
+    zoomTitle.textContent = title;
+    zoomBody.textContent = "";
+    zoomBody.append(...nodes);
+    zoomLayer.removeAttribute("hidden");
+    zoomLayer.dataset.open = "true";
+    const focusTarget = zoomLayer.querySelector(".card-zoom-close");
+    // TASK-FIX17-D R1：抽屉里的任何 focus() 都必须 preventScroll，否则浏览器会把
+    // `.main` 横向滚出去（问题 7 的复发路径）。
+    if (focusTarget && typeof focusTarget.focus === "function") {
+      try {
+        focusTarget.focus({ preventScroll: true });
+      } catch {
+        // 老内核不认 options：焦点不是安全边界，忽略。
+      }
+    }
+  }
+
+  function closeZoom() {
+    if (!zoomLayer) return;
+    zoomLayer.setAttribute("hidden", "");
+    zoomLayer.dataset.open = "false";
+    zoomBody.textContent = "";
+  }
+
+  function isZoomOpen() {
+    return Boolean(zoomLayer && zoomLayer.dataset.open === "true");
   }
 
   /* ---------------- 上下文条 / 会话头 ---------------- */
@@ -891,9 +1108,16 @@ export default function createAiDrawer(elements) {
     return pool.filter((item) => !ids.has(item.stepId));
   }
 
-  /** 角标四态 + tooltip 两段（TASK-V4-H §5.6）。 */
-  function buildReviewMark(approval) {
-    const key = ["safe", "caution", "danger"].includes(approval.risk) ? approval.risk : "none";
+  /**
+   * 角标四态 + tooltip 两段（TASK-V4-H §5.6）。
+   *
+   * 0.4.0 需求 10：入参改成**归一化后的审阅视图**（`toReviewView` 的输出），
+   * 确认卡与已执行步骤共用这一个渲染。字段名仍然是确认卡那套
+   * （risk / effect / confirmWhy / reviewReason / reviewModel / reversible），
+   * 所以 existing 确认卡的行为一个字都没变。
+   */
+  function buildReviewMark(view) {
+    const key = ["safe", "caution", "danger"].includes(view.risk) ? view.risk : "none";
     const state = REVIEW_STATE[key];
     const mark = el("span", {
       "data-role": "approval-review",
@@ -914,7 +1138,7 @@ export default function createAiDrawer(elements) {
       el(
         "p",
         {},
-        approval.effect ||
+        view.effect ||
           (state.state === "none"
             ? "审阅服务没给出结论，这一条没有效果评估可看。"
             : "审阅没有给出这一段的具体影响。"),
@@ -926,23 +1150,45 @@ export default function createAiDrawer(elements) {
       el(
         "p",
         {},
-        approval.confirmWhy ||
+        view.confirmWhy ||
           (state.state === "none"
-            ? approval.reviewReason
-              ? `${approval.reviewReason}，所以没有送审：一定要你亲自看过这条命令才行。`
+            ? view.reviewReason
+              ? `${view.reviewReason}，所以没有送审：一定要你亲自看过这条命令才行。`
               : "审阅不可用，按「需要确认」处理：一定要你亲自看过这条命令才行。"
             : "审阅没有说明为什么要你确认；按当前安全档位，这条不会自动执行。"),
       ),
     );
     const metaParts = [];
-    if (approval.reviewModel) metaParts.push(`审核 AI · ${approval.reviewModel}`);
-    metaParts.push(`risk=${approval.risk || "null"}`);
-    if (approval.reversible !== null && approval.reversible !== undefined) {
-      metaParts.push(`reversible=${approval.reversible === true}`);
+    if (view.reviewModel) metaParts.push(`审核 AI · ${view.reviewModel}`);
+    metaParts.push(`risk=${view.risk || "null"}`);
+    if (view.reversible !== null && view.reversible !== undefined) {
+      metaParts.push(`reversible=${view.reversible === true}`);
     }
     tip.appendChild(el("div", { className: "rt-foot" }, metaParts.join(" · ")));
     mark.appendChild(tip);
     return mark;
+  }
+
+  /**
+   * 卡片右上角的「放大」按钮（0.4.0 需求 9）。
+   *
+   * 放大视图的内容由调用方给（`nodes` 是**已经建好的 DOM 节点**，不是字符串）：
+   * 这样命令、完整输出、diff 都能原样铺进去，且与卡片本身共享同一份数据源，
+   * 不会出现「卡片显示的和放大后看到的不一样」。
+   */
+  function buildZoomButton(label, nodes) {
+    const btn = el("button", {
+      type: "button",
+      className: "card-zoom-btn",
+      "data-role": "card-zoom-open",
+      title: "放大看完整内容",
+      "aria-label": "放大看完整内容",
+    }, "⤢");
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openZoom(label, nodes);
+    });
+    return btn;
   }
 
   function buildApprovalCard(approval) {
@@ -1004,7 +1250,20 @@ export default function createAiDrawer(elements) {
     actions.append(run, rest, skip);
     card.appendChild(actions);
     // 右下角角标（四态 + tooltip 两段）。
-    card.appendChild(buildReviewMark(approval));
+    // 0.4.0 需求 10：归一化后再画，与已执行步骤用同一套渲染。
+    card.appendChild(buildReviewMark(toReviewView(approval)));
+    // 放大视图：命令全文 + 文件 + diff + 理由/影响/审阅判断（0.4.0 需求 9）。
+    const zoomNodes = [];
+    if (approval.command) zoomNodes.push(el("pre", { className: "zoom-cmd" }, approval.command));
+    if (approval.path) zoomNodes.push(el("div", { className: "zoom-path" }, `文件：${approval.path}`));
+    if (approval.diff) zoomNodes.push(buildDiffBlock(approval.diff));
+    if (approval.why) zoomNodes.push(el("div", { className: "zoom-why" }, approval.why));
+    if (approval.effect) zoomNodes.push(el("div", { className: "zoom-why" }, `${TIP_TITLE_EFFECT}：${approval.effect}`));
+    if (approval.confirmWhy) zoomNodes.push(el("div", { className: "zoom-why" }, `${TIP_TITLE_WHY}：${approval.confirmWhy}`));
+    if (approval.justification) zoomNodes.push(el("div", { className: "zoom-why" }, `审阅判断：${approval.justification}`));
+    // 0.4.0 需求 10：审核 AI 的模型名也要能在放大层里看到（tooltip 里只有一行小字）。
+    if (approval.reviewModel) zoomNodes.push(el("div", { className: "zoom-why" }, `审核 AI：${approval.reviewModel}`));
+    card.appendChild(buildZoomButton(approval.path ? "改文件" : "要你确认的命令", zoomNodes));
     return card;
   }
 
@@ -1037,6 +1296,65 @@ export default function createAiDrawer(elements) {
     return wrap;
   }
 
+  /**
+   * 已执行步骤的审阅行（0.4.0 需求 10）。
+   *
+   * 只在 `step.review` 真的存在时画（老会话没有 → 一个像素都不多出来）。
+   * 位置：放在卡片**底部**（输出/按钮之后）—— 审阅结论是「这条命令是什么意思」的
+   * 元信息，不是命令本身；插在命令代码块中间会把「命令 + 输出」的阅读段落切开。
+   *
+   * DOM 契约（与上面 composer 那段同一种记法，探针/测试靠它们定位）：
+   *   一行仓库节点 `data-role="agent-step-review"` + `data-decision="auto|confirm"`，
+   *   类名 `.step-review` / `.step-review-auto` / `.step-review-confirm`，
+   *   行尾挂四态角标（`data-role="approval-review"`，与确认卡同一个渲染）。
+   *
+   * 文案分三支（见 `reviewHeadline`），每支都挂同一个四态角标（hover 看细节）。
+   */
+  function buildStepReview(review) {
+    const view = toReviewView(review);
+    const auto = view.decision === "confirm" ? "confirm" : "auto";
+    const line = el("div", {
+      "data-role": "agent-step-review",
+      "data-decision": auto,
+      className: `step-review ${auto === "auto" ? "step-review-auto" : "step-review-confirm"}`,
+    });
+    const glyph = el(
+      "span",
+      { className: "step-review-glyph", "aria-hidden": "true" },
+      auto === "auto" ? "⇢" : "?",
+    );
+    line.append(glyph, el("span", { className: "step-review-text" }, reviewHeadline(review)));
+    // 四态角标复用（tooltip 里有 effect / why / 模型名），放在行尾。
+    line.appendChild(buildReviewMark(view));
+    return line;
+  }
+
+  /**
+   * 放大层里的审阅全文（0.4.0 需求 10）。
+   *
+   * 放大层是「看全文」的地方，所以这里把能说的全铺开：判定中文说明、为什么、
+   * 执行后会发生什么、审阅 AI 的一句话依据、审核 AI 的模型名。
+   * 内部字段名（tier / guardOk / aligned）一个都不给用户看。
+   */
+  function buildStepReviewZoom(review) {
+    const view = toReviewView(review);
+    const box = el("div", { "data-role": "agent-step-review-zoom", className: "step-review zoom-review" });
+    box.appendChild(el("div", { className: "zoom-review-head" }, `这件事 AI 怎么判：${reviewDecisionText(review)}`));
+    if (view.decision === "confirm") {
+      box.appendChild(
+        el("div", { className: "zoom-why" }, view.reviewReason ? `为什么问你：${view.reviewReason}` : "为什么问你：没记录原因"),
+      );
+    } else {
+      box.appendChild(
+        el("div", { className: "zoom-why" }, view.reviewReason ? `为什么没问你：${view.reviewReason}` : "为什么没问你：没有记录理由"),
+      );
+    }
+    if (view.effect) box.appendChild(el("div", { className: "zoom-why" }, `${TIP_TITLE_EFFECT}：${view.effect}`));
+    if (view.justification) box.appendChild(el("div", { className: "zoom-why" }, `审阅判断：${view.justification}`));
+    if (view.reviewModel) box.appendChild(el("div", { className: "zoom-why" }, `审核 AI：${view.reviewModel}`));
+    return box;
+  }
+
   /** 审阅中的那一行（TASK-FIX17-J R5）：灰色，带一句「最多 60 秒」。 */
   function buildReviewingLine() {
     // 60 秒对应 REVIEW_TIMEOUT_MS；前端不自己算超时，只说实话。
@@ -1055,12 +1373,20 @@ export default function createAiDrawer(elements) {
   }
 
   function buildToolCard(step, snapshot, index) {
+    // 0.4.0 需求 9：「卡片种类」从前端认出来 —— 服务端还是只有 run_command / edit_file。
+    const view = classifyStep(step);
     const stepEl = el("div", {
       "data-role": "agent-step",
       "data-index": String(step.index || index + 1),
       "data-status": step.status,
       "data-step-id": step.stepId,
-      className: "tool",
+      // 分型给样式与测试用（.step-view-read 等）；不影响既有属性。
+      "data-view": view.view,
+      className: `tool step-view-${view.view}`,
+      // 0.4.0 需求 10：有审阅结论的步骤要能不裁切地露出四态角标的 tooltip
+      // （`.tool` 原本是 overflow:hidden，会把悬停说明裁在卡片里）。
+      // 没有 review 的老会话不写这个属性 → 样式与行为与以前完全一致。
+      ...(step.review ? { "data-has-review": "true" } : {}),
     });
 
     const head = el("div", { className: "tool-head" });
@@ -1075,7 +1401,15 @@ export default function createAiDrawer(elements) {
     head.appendChild(
       el("span", { className: `dot dot-${dotTone(step.status)}`, title: stateText, "aria-label": stateText }),
     );
-    head.appendChild(el("span", { className: "tool-name" }, "run_command"));
+    // 卡片头的名字按**这一步实际在干什么**显示：以前写死 "run_command"，于是 H 卡的
+    // 「改文件」步骤也显示成跑命令，用户看不出这一步是在改文件。
+    head.appendChild(el("span", { className: "tool-name" }, view.label));
+    // subject（文件名 / 目录 / 搜索词 / git 子命令）跟在名字后面，取不到就不占位置。
+    if (view.subject) {
+      head.appendChild(
+        el("span", { className: "tool-target", "data-role": "agent-step-subject", title: view.subject }, `· ${view.subject}`),
+      );
+    }
     head.appendChild(el("span", { className: "tool-sep", "aria-hidden": "true" }, "·"));
     head.appendChild(el("span", { className: "tool-sub" }, stateText));
     const right = el("span", { className: "tool-right" });
@@ -1086,15 +1420,37 @@ export default function createAiDrawer(elements) {
       right.appendChild(el("span", { className: "tool-time" }, `退出 ${step.exitCode}`));
     }
     head.appendChild(right);
+    // 放大视图的内容：命令全文 + 完整输出 + 出错的 userText。
+    const zoomNodes = [];
+    if (step.command) zoomNodes.push(el("pre", { className: "zoom-cmd" }, step.command));
+    if (step.why) zoomNodes.push(el("div", { className: "zoom-why" }, step.why));
+    if (step.diff) zoomNodes.push(buildDiffBlock(step.diff));
+    if (step.output) zoomNodes.push(el("pre", { className: "zoom-out" }, step.output));
+    if (step.userText) zoomNodes.push(el("div", { className: "zoom-why" }, step.userText));
+    // 0.4.0 需求 10：审阅结论也进放大层（这里可以铺全文：为什么、影响、依据、模型名）。
+    if (step.review) zoomNodes.push(buildStepReviewZoom(step.review));
+    if (!step.command && !step.output && !step.userText && !step.review) {
+      zoomNodes.push(el("div", { className: "zoom-empty" }, "这一步没有可展开的内容。"));
+    }
+    head.appendChild(buildZoomButton(step.kind === "edit" ? "改文件" : "命令", zoomNodes));
     stepEl.appendChild(head);
 
     if (step.command) {
       stepEl.appendChild(
         el("code", { "data-role": "agent-step-cmd", className: "tool-cmd" }, step.command),
       );
+    } else if (view.view === "edit" && step.editPath) {
+      // 改文件的步骤**不带 command**：以前这张卡的命令区是空的，用户看不到改的是哪个文件。
+      stepEl.appendChild(
+        el("code", { "data-role": "agent-step-cmd", className: "tool-cmd" }, step.editPath),
+      );
     }
     if (step.why) {
       stepEl.appendChild(el("div", { className: "step-why" }, step.why));
+    }
+    // 服务端 H 卡会在编辑类步骤上带 diff；没有就不画（老服务端照旧）。
+    if (step.diff) {
+      stepEl.appendChild(buildDiffBlock(step.diff));
     }
     if (step.userText) {
       stepEl.appendChild(el("div", { className: "step-usertext" }, step.userText));
@@ -1104,10 +1460,28 @@ export default function createAiDrawer(elements) {
       stepEl.appendChild(buildReviewingLine());
     }
 
+    // 搜索卡：输出上方先给一句「命中 N 行」（输出为空时说「没有命中」）。
+    // 数字只数非空行 —— 空行不是「命中」。
+    if (view.view === "search") {
+      const hits = countOutputLines(step.output);
+      stepEl.appendChild(
+        el(
+          "div",
+          { "data-role": "step-search-count", className: "step-search-count" },
+          hits > 0 ? `命中 ${hits} 行` : "没有命中",
+        ),
+      );
+    }
+
     // 输出：默认只露 3 行（折叠），点「展开」看全部。
     if (step.output && step.output.length > 0) {
       const expanded = expandedSteps.has(step.stepId);
-      const out = el("pre", { "data-role": "agent-step-out", className: "tool-out" }, step.output);
+      // git diff / git show：逐行建节点上色（不用 innerHTML）；其它情况一整块 <pre> 不变。
+      // 两个分支的探针完全一样（`agent-step-out` + `data-collapsed` + 展开按钮），
+      // 所以折叠/展开与老测试都不受影响。
+      const out = isGitDiffView(view)
+        ? buildGitOutputLines(step.output)
+        : el("pre", { "data-role": "agent-step-out", className: "tool-out" }, step.output);
       if (!expanded) out.setAttribute("data-collapsed", "true");
       const foot = el("button", {
         type: "button",
@@ -1125,6 +1499,14 @@ export default function createAiDrawer(elements) {
         render(agentStore.getSnapshot());
       });
       stepEl.append(out, foot);
+    }
+
+    // 0.4.0 需求 10：审阅结论跟着卡片走，命令执行完也不消失。
+    // 放在卡片**最底部**：审阅是「这条命令到底怎么回事」的元信息，不是命令本身；
+    // 插在头像/命令/输出之间会把「命令 → 输出」的阅读段落切成两半。
+    // 老会话没有 step.review → 一个像素都不多出来。
+    if (step.review) {
+      stepEl.appendChild(buildStepReview(step.review));
     }
 
     const approval = approvalForStep(snapshot, step.stepId);
@@ -1271,6 +1653,15 @@ export default function createAiDrawer(elements) {
 
     if (turn.steps.length === 0 && snapshot.status === "running" && turnIndex === snapshot.turns.length - 1) {
       block.appendChild(el("div", { className: "agent-thinking" }, "正在想怎么做…"));
+    }
+
+    // 0.4.0 需求 6：重连接管回来的任务，本地还没有步骤节点（服务端的 agent.state
+    // 只给步数）。说一句实话，别让用户以为页面卡住了。
+    if (turn.resumedSteps > turn.steps.length && snapshot.status === "running") {
+      block.appendChild(
+        el("div", { className: "agent-thinking", "data-role": "agent-resumed" },
+          `已经跑了 ${turn.resumedSteps} 步，接着看下面的新进展…`),
+      );
     }
 
     for (let index = 0; index < turn.steps.length; index += 1) {
@@ -1657,6 +2048,16 @@ export default function createAiDrawer(elements) {
         },
         true,
       );
+
+      // 0.4.0 需求 9：放大视图的 Esc 关闭。单独一条监听、与上面两条菜单互不影响
+      // （放大层可以盖在时间线上，与模型/会话下拉无关）。
+      host.addEventListener("keydown", (event) => {
+        if (isZoomOpen() && event.key === "Escape") {
+          event.stopPropagation();
+          event.preventDefault();
+          closeZoom();
+        }
+      });
 
       attachComposerBehavior();
       restoreHeight();

@@ -112,6 +112,20 @@ export default function createHostsPanel(elements) {
   let hosts = [];
   let currentSessionId = null;
   let opened = false;
+  /* 0.4.0：空态主机列表要在用户增删主机后自动重画，而它不在本面板里
+     （空态在 app/index.html 的 terminal-empty 里）。所以这里只存回调，
+     由 app.js 注册；失败的刷新不通知 —— 清单没变，重画只会把「读不到」
+     那一行刷掉。 */
+  const hostsChangedHandlers = [];
+  function notifyHostsChanged() {
+    for (const handler of hostsChangedHandlers.slice()) {
+      try {
+        handler();
+      } catch {
+        // 一个订阅者抛错不能连累其余订阅者（与 store 的订阅语义一致）。
+      }
+    }
+  }
 
   /** 面板范围 = 标签栏底边 → 状态栏顶边（覆盖层，但绝不遮这两条）。 */
   function syncPanelTop() {
@@ -583,6 +597,8 @@ export default function createHostsPanel(elements) {
     }
     hosts = Array.isArray(result.data && result.data.hosts) ? result.data.hosts : [];
     render();
+    // 清单真变了才通知（失败的刷新不动 hosts，也不该让空态闪一下）。
+    notifyHostsChanged();
   }
 
   function connectedHostIds(snapshot) {
@@ -657,6 +673,9 @@ export default function createHostsPanel(elements) {
           return;
         }
         await refreshHosts();
+        // 「删除成功」这件事本身也要通知一次：refreshHosts 失败时 hosts 仍是旧的
+        // （包含刚删掉的那台），空态必须知道它已经过期，不能一直列着删掉的主机。
+        notifyHostsChanged();
         onNotice(`已删除主机 ${host.name}。`, "ok");
       });
       // 右键也能出「编辑 / 删除」：直接把工具按钮显示出来（CSS 靠 hover/focus 显示）。
@@ -748,6 +767,24 @@ export default function createHostsPanel(elements) {
       else this.open();
     },
     refreshHosts,
+    /**
+     * 连接一台主机（0.4.0 空态列表用）。
+     *
+     * 为什么要暴露而不是让空态自己发帧：凭据缺失时要弹表单、指纹未记录时要
+     * 弹核对卡 —— 全在 connectHost 里。复制一份到 app.js 就是两份会分叉的逻辑。
+     */
+    connect(host) {
+      return connectHost(host);
+    },
+    /** 注册「主机清单变了」回调（刷新成功 / 删除成功之后触发）。 */
+    onHostsChanged(callback) {
+      if (typeof callback !== "function") return () => {};
+      hostsChangedHandlers.push(callback);
+      return () => {
+        const index = hostsChangedHandlers.indexOf(callback);
+        if (index >= 0) hostsChangedHandlers.splice(index, 1);
+      };
+    },
     /** 远程标签建立 / 关闭后由 app.js 调用：刷新绿点与文件树绑定。 */
     sync() {
       if (opened) syncPanelTop();
