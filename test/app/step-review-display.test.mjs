@@ -70,11 +70,16 @@ test("需求10：restoreSession 把 step.review 接回历史步骤（重开抽�
   assert.equal(restoreLines.length, 1, "step.review 只该在 steps 映射里占一行");
 });
 
-test("需求10：onStep（实时帧）不接 review —— 服务端 agent.step 帧不带它", () => {
-  // 这里看**原始源码**（带注释）：要锁的正是那句「为什么这里不接」。
+test("需求10：onStep（实时帧）也透传 review —— 服务端每处 agent.step 都带它", () => {
+  // 0.4.0 b9fix：需求 10 要的是「执行完就保留、点开就能看」。只靠落盘的话必须切会话/刷新，
+  // 跑完当场是空白；所以实时帧也带 review，store 条件透传（缺字段的后续帧不覆盖已有值）。
   const onStep = bodyOf(STORE_JS, "onStep(frame) {", "onReview(frame) {");
-  assert.equal(/review:/.test(onStep), false, "实时帧没有 review；协议不为它加字段（走落盘）");
-  assert.match(onStep, /这里故意不接 review/, "注释要说清「review 走落盘」这条路径");
+  assert.match(
+    onStep,
+    /frame\.review && typeof frame\.review === "object" \? \{ review: frame\.review \} : \{\}/,
+    "onStep 必须条件透传 frame.review（老服务端 / 没带 review 的帧不抹掉已有结论）",
+  );
+  assert.equal(onStep.includes("这里故意不接 review"), false, "那句「不接 review」的旧注释必须去掉");
 });
 
 /* ---------------------------------------------------- 2. UI 探针与文案 */
@@ -143,11 +148,12 @@ test("需求10：toReviewView 把 step.review 的 reason 归一成「为什么�
 test("需求10：buildToolCard 的 zoomNodes 里有审阅（放大能看全文）", () => {
   const tool = bodyOf(DRAWER_CODE, "function buildToolCard(step, snapshot, index) {", "function dotTone(status) {");
   assert.ok(tool.includes("zoomNodes.push(buildStepReviewZoom(step.review))"), "有 step.review 时必须铺进放大层");
-  // 「没有可展开的内容」那句兜底要把 review 算进去，否则有审阅的步骤会同时出现两行。
+  // 「没有可展开的内容」那句兜底要把 command/why/diff/output/userText/review 全算进去：
+  // 改文件步骤的 command 是空字符串（内容在 editPath / diff 里），只判 command 会误报。
   assert.match(
     tool,
-    /!step\.command && !step\.output && !step\.userText && !step\.review/,
-    "兜底空文案的条件必须把 review 算上",
+    /!step\.command && !step\.why && !step\.diff && !step\.output && !step\.userText && !step\.review/,
+    "兜底空文案的条件必须把 command/why/diff/output/userText/review 全算上（改文件步骤 command 为空，漏判 diff 会误报「没有可展开的内容」）",
   );
   // 放大层给全文：为什么 + 影响 + 依据 + 模型名。
   const zoom = bodyOf(DRAWER_CODE, "function buildStepReviewZoom(review) {", "\n  }\n");

@@ -924,3 +924,46 @@ test("H-R3：agent.approval 帧带 reviewReason / reviewHit（judge 原话透传
   agent.resolveApproval({ approvalId: approval.approvalId, approved: false });
   await waitForFrame(send, "agent.done");
 });
+
+// ------------------------------------------------ 0.4.0 需求 10：实时帧带审阅结论
+// 走查缺口：落盘那份齐全，但实时 agent.step 帧不带 review，于是任务**刚跑完**时卡片是空白，
+// 必须切会话 / 刷新才看得到。这两条锁死「实时路径也不空白」。
+
+test("需求10：自动放行的 step 帧带 review（decision=auto + reason）", async () => {
+  const { agent, send } = makeAgent({ plan: [{ command: "ls", why: "看看有什么" }] });
+  agent.start({ requestId: "r1", question: "q", sessionId: "s1", socket: SOCKET, send, config: {} });
+  await waitForFrame(send, "agent.done");
+
+  const step = send.ofType("agent.step").find((frame) => frame.status === "done");
+  assert.ok(step, "应该有一条 done 的 step 帧");
+  assert.equal(typeof step.review, "object", "实时帧必须带审阅结论（否则跑完当场是空白）");
+  assert.equal(step.review.decision, "auto");
+  assert.equal(step.review.reason, "内置只读白名单", "自动放行要写明为什么没问你");
+});
+
+test("需求10：要确认的 step 帧也带 review（decision=confirm）", async () => {
+  const runner = fakeRunner({ ok: true, exitCode: 0, output: "removed", truncated: false, durationMs: 5 });
+  const fn = async (args) => {
+    await args.tools.run_command.execute({ command: "rm -rf build", why: "清理" }, { toolCallId: "call_review" });
+    return { text: "删掉了。" };
+  };
+  const send = makeSend();
+  const agent = createAgentRunner({ log: () => {}, runner, generateText: fn, judgeFn: confirmJudge });
+  agent.start({ requestId: "r1", question: "q", sessionId: "s1", socket: SOCKET, send, config: {} });
+
+  // 等确认时结论就已经在帧上了。
+  await waitForFrame(send, "agent.approval");
+  const awaiting = send.ofType("agent.step").find((frame) => frame.status === "awaiting");
+  assert.ok(awaiting, "confirm 级命令要先发一条 awaiting 的 step 帧");
+  assert.equal(awaiting.review.decision, "confirm", "等待确认的那一帧也要带审阅结论");
+  assert.ok(typeof awaiting.review.reason === "string" && awaiting.review.reason.length > 0, "confirm 也要说明为什么问你");
+
+  // 放行后跑完：done 那一帧的 review 同样是 confirm（结论不许在收尾时丢）。
+  const approval = send.first("agent.approval");
+  agent.resolveApproval({ approvalId: approval.approvalId, approved: true });
+  await waitForFrame(send, "agent.done");
+  const done = send.ofType("agent.step").find((frame) => frame.status === "done");
+  assert.ok(done, "放行后应该有 done 的 step 帧");
+  assert.equal(done.review.decision, "confirm");
+  assert.ok(typeof done.review.reason === "string" && done.review.reason.length > 0, "done 的 review.reason 必须是非空字符串");
+});

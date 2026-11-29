@@ -1429,7 +1429,7 @@ export default function createAiDrawer(elements) {
     if (step.userText) zoomNodes.push(el("div", { className: "zoom-why" }, step.userText));
     // 0.4.0 需求 10：审阅结论也进放大层（这里可以铺全文：为什么、影响、依据、模型名）。
     if (step.review) zoomNodes.push(buildStepReviewZoom(step.review));
-    if (!step.command && !step.output && !step.userText && !step.review) {
+    if (!step.command && !step.why && !step.diff && !step.output && !step.userText && !step.review) {
       zoomNodes.push(el("div", { className: "zoom-empty" }, "这一步没有可展开的内容。"));
     }
     head.appendChild(buildZoomButton(step.kind === "edit" ? "改文件" : "命令", zoomNodes));

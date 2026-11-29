@@ -466,3 +466,45 @@ test('需求6：本地正在跑另一个任务时 onState 返回 {adopted:false,
   assert.equal(after.turns[0].round, before.turns[0].round);
   assert.equal(after.turns[0].resumedSteps, 0);
 });
+
+// ---------------------------------------------------------------- 0.4.0 需求 10（实时帧）
+
+test("需求10：onStep 透传 review；后续帧没带 review 时不覆盖已有结论", () => {
+  const { store } = makeStore();
+  local(store, "pty-a");
+  store.beginRun({ requestId: "r1", question: "看看目录" });
+  store.onStart({ requestId: "r1", taskId: "t1", sessionId: "s-1", round: 1 });
+
+  // 1. 实时帧带审阅结论（服务端每处 agent.step 都带）。
+  const review = { decision: "auto", reason: "内置只读白名单" };
+  store.onStep({
+    requestId: "r1",
+    taskId: "t1",
+    sessionId: "s-1",
+    stepId: "st-live",
+    index: 1,
+    kind: "command",
+    status: "running",
+    command: "ls",
+    review,
+  });
+  let step = store.getSnapshot().turns[0].steps[0];
+  assert.deepEqual(step.review, review, "跑完当场卡片就要有审阅结论（不必等刷新读回落盘那份）");
+
+  // 2. 同一 stepId 的后续帧没带 review：结论必须留着，状态照常前进。
+  store.onStep({
+    requestId: "r1",
+    taskId: "t1",
+    sessionId: "s-1",
+    stepId: "st-live",
+    index: 1,
+    kind: "command",
+    status: "done",
+    command: "ls",
+    output: "a.txt",
+    exitCode: 0,
+  });
+  step = store.getSnapshot().turns[0].steps[0];
+  assert.equal(step.status, "done", "状态要跟着最新帧走");
+  assert.deepEqual(step.review, review, "没带 review 的后续帧不许把已有结论抹成 undefined/null");
+});

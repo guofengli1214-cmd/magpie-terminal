@@ -612,9 +612,10 @@ export default function createAgentStore() {
         kind: frame.kind === "note" ? "note" : frame.kind === "edit" ? "edit" : "command",
         ...(typeof frame.editPath === "string" && frame.editPath ? { editPath: frame.editPath } : {}),
         ...(frame.diff && typeof frame.diff === "object" ? { diff: frame.diff } : {}),
-        // 0.4.0 需求 10：**这里故意不接 review**。服务端的 agent.step 帧不带审阅结论
-        // （已决定走落盘，不为它改协议），所以实时帧上的 review 永远是空的；
-        // 历史步骤的 review 由上面的 restoreSession 从 GET /api/ai/sessions/:id 接回来。
+        // 0.4.0 需求 10：实时帧也带审阅结论（服务端每处 agent.step 都带 review），
+        // 所以跑完当场卡片就有「AI 自己放行了：…」那一行，不必等刷新。
+        // 缺字段的帧（老服务端 / 非审阅步骤）不覆盖已有值，历史步骤仍由 restoreSession 补齐。
+        ...(frame.review && typeof frame.review === "object" ? { review: frame.review } : {}),
         status: pickStepStatus(frame.status),
         command: typeof frame.command === "string" ? frame.command : "",
         why: typeof frame.why === "string" ? frame.why : "",

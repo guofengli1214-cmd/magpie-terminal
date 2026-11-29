@@ -710,6 +710,22 @@ AI 在终端里跑一条长命令时，整个 SSE 流是静止的：一旦静默
 
 ---
 
+## 6.10 实时帧上的审阅结论（0.4.0 需求 10）
+
+`agent.step` 帧现在带 `review` 字段（与 §6.8 落盘那份**同一个对象**），
+12 处 emit 全都带：`run_command` 的 running / awaiting / skipped / denied / failed / done，
+`edit_file` 的同一套六种状态。
+
+为什么帧上也要带：需求 10 要的是「执行完就保留、点开放大能看到、自动放行要写明理由」。
+只靠落盘的话，用户必须切会话或刷新（走 `GET /api/ai/sessions/:id` 的 `restoreSession`）
+才看得到，跑完当场是空白。
+
+前端 `app/core/agent-store.js` 的 `onStep` 做**条件透传**：
+`...(frame.review && typeof frame.review === "object" ? { review: frame.review } : {})`——
+老服务端或没带 review 的后续帧不会把已有结论抹掉。
+
+---
+
 ## 7. 前端状态模型（`app/core/agent-store.js` 新增）
 
 ```js

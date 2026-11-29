@@ -703,6 +703,8 @@ export function createAgentRunner(opts = {}) {
           status: auto ? "running" : "awaiting",
           command,
           why: typeof why === "string" ? why : "",
+          // 0.4.0 需求 10：实时帧也带审阅结论，跑完当场就能看到；落盘那份在 recordStep 里。
+          review: reviewRecord,
         });
         recordStep({
           stepId,
@@ -728,7 +730,7 @@ export function createAgentRunner(opts = {}) {
             justification: verdict.justification,
           });
           if (stopped || answer.aborted) {
-            emit({ type: "agent.step", requestId, taskId, stepId, index, kind: "command", status: "skipped", command, why });
+            emit({ type: "agent.step", requestId, taskId, stepId, index, kind: "command", status: "skipped", command, why, review: reviewRecord });
             recordStep({ stepId, command, decision: "confirm", status: "skipped", endedAt: Date.now(), review: reviewRecord });
             return { denied: true, aborted: true, userText: "任务已停止，不要再执行任何命令。" };
           }
@@ -744,6 +746,7 @@ export function createAgentRunner(opts = {}) {
               command,
               why,
               userText: answer.timeout ? "等你确认超时了，这条没有执行。" : DENIED_USER_TEXT,
+              review: reviewRecord,
             });
             recordStep({ stepId, command, decision: "confirm", status: "denied", endedAt: Date.now(), review: reviewRecord });
             return { denied: true, userText: DENIED_USER_TEXT };
@@ -759,6 +762,7 @@ export function createAgentRunner(opts = {}) {
             status: "running",
             command,
             why,
+            review: reviewRecord,
           });
           recordStep({ stepId, command, decision: "confirm", status: "running", review: reviewRecord });
         }
@@ -799,6 +803,7 @@ export function createAgentRunner(opts = {}) {
             output: failedOutput,
             exitCode: runResult && runResult.exitCode !== undefined ? runResult.exitCode : null,
             userText,
+            review: reviewRecord,
           });
           recordStep({
             stepId,
@@ -831,6 +836,7 @@ export function createAgentRunner(opts = {}) {
           exitCode: runResult.exitCode === undefined ? null : runResult.exitCode,
           durationMs: runResult.durationMs === undefined ? undefined : runResult.durationMs,
           ...(runResult.userText ? { userText: runResult.userText } : {}),
+          review: reviewRecord,
         });
         recordStep({
           stepId,
@@ -972,6 +978,8 @@ export function createAgentRunner(opts = {}) {
           why: whyText,
           editPath: path,
           diff,
+          // 0.4.0 需求 10：实时帧也带审阅结论，跑完当场就能看到；落盘那份在 recordStep 里。
+          review,
         });
         recordStep({
           stepId,
@@ -1013,6 +1021,7 @@ export function createAgentRunner(opts = {}) {
               why: whyText,
               editPath: path,
               diff,
+              review,
             });
             recordStep({ stepId, editPath: path, diff, review, status: "skipped", endedAt: Date.now() });
             return { denied: true, aborted: true, userText: "任务已停止，不要再改任何文件。" };
@@ -1034,6 +1043,7 @@ export function createAgentRunner(opts = {}) {
               editPath: path,
               diff,
               userText,
+              review,
             });
             recordStep({ stepId, editPath: path, diff, review, status: "denied", endedAt: Date.now() });
             return { denied: true, userText };
@@ -1051,6 +1061,7 @@ export function createAgentRunner(opts = {}) {
             why: whyText,
             editPath: path,
             diff,
+            review,
           });
           recordStep({
             stepId,
@@ -1080,6 +1091,7 @@ export function createAgentRunner(opts = {}) {
             editPath: path,
             diff,
             userText,
+            review,
           });
           recordStep({
             stepId,
@@ -1105,6 +1117,7 @@ export function createAgentRunner(opts = {}) {
           why: whyText,
           editPath: path,
           diff,
+          review,
         });
         recordStep({
           stepId,
