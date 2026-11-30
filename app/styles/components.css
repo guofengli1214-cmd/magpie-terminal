@@ -4974,6 +4974,8 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
 .agent-bubble {
   max-width: 100%;
   box-sizing: border-box;
+  /* 列是 flex 容器且有 max-height：子项必须按自然高度排，否则 40 条会被等比压成一堆 13px 的细条（0.5.0 走查实测），收起态也就永远滚不动。 */
+  flex: 0 0 auto;
   padding: 6px 8px;
   border-radius: 8px;
   border: 1px solid color-mix(in srgb, var(--term-line-3) 70%, transparent);
