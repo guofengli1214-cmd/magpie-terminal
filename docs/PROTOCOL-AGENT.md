@@ -161,8 +161,11 @@ export const KNOWN_FIELDS = Object.freeze([
 **先按 shell 家族分支**（`shellFamilyOf()`，`src/ai/runner.mjs`）：
 
 - `session.shell.name` 匹配 `/powershell|pwsh/i`（`PowerShell 7` / `PowerShell 5` / `pwsh`）→ **PowerShell 分支**（§4.1-PS）
+- `session.shell.name` 的**路径末尾**是 `cmd` / `cmd.exe`（如 `C:\Windows\system32\cmd.exe`）→ **cmd 分支**（§4.1-cmd）。
+  判据是 `/(^|[/\\])cmd(\.exe)?$/i`，放在 powershell 判断**之后**，所以 `cmdlet` 这类名字不会被误判。
 - 其它一切（`bash`、`ssh user@host`、`null`）→ **bash 分支**（§4.1-bash）。
-  远程 SSH 会话的 `shell.name` 是 `ssh <user>@<host>`，远端跑的是 Linux bash，**必须走 bash 分支**。
+  远程 SSH 会话的 `shell.name` 是 `ssh <user>@<host>`，**永远不含 `cmd.exe`**，
+  所以名字只能用来「猜先试哪一支」；远端到底跑的是哪个 shell 由 §4.4 的运行期探测试出来。
 
 runner 通过 `setShellNameResolver(fn)` 拿到 shell 名（`src/server/ws.mjs` 注入，与
 `setSessionResolver` 相互独立）；解析器抛错时退化为 bash 分支。
@@ -231,6 +234,29 @@ export function buildPowerShellPayload(command, startMark, endMark) {
 
 写入：`registry.write(sessionId, payload)`（本地是 `sessions.write`，远程是 `remote.write`）。
 
+#### 4.1-cmd（远端 SSH 到 Windows 的 `cmd.exe`，0.5.0）
+
+`buildCmdPayload(command, startMark, endMark)`，三个片段用 **CR（`\r`）**连接，末尾再补一个 `\r`：
+
+```js
+export function buildCmdPayload(command, startMark, endMark) {
+  const body = String(command).replace(/\r\n/g, "\n").replace(/\n/g, "\r");
+  return [`echo ${startMark}`, body, `echo ${endMark}%ERRORLEVEL%`].join("\r") + "\r";
+}
+```
+
+为什么这样：
+
+| 点 | 说明 |
+|---|---|
+| 没有 `printf` / `$?` | cmd 只有内建 `echo`；退出码用 `%ERRORLEVEL%` |
+| 逐行提交 | 交互式 cmd 是逐行读、逐行执行，多行命令**原样按行发**（和用户手打一样）；不要用 `( … )` 包（cmd 里含义不同） |
+| `%ERRORLEVEL%` 的位置 | 它在**最后一行被解析时**才展开，那时上一条命令已跑完 → 拿到的是真实退出码 |
+| 不加 `2>&1` | cmd 的重定向语义与 bash 不同，保持与用户手打一致 |
+
+结束标记格式与 bash / PowerShell 分支一致（`<endMark><数字>`），所以 §4.2 的 `splitBuffer()` 不用改。
+输出**不做** PowerShell 那套清洗（`stripTerminalNoise` / `cleanPowerShellOutput`），走与 bash 相同的处理。
+
 ### 4.2 切分（**这里有个必须处理的坑**）
 
 终端的回显里也会出现 `startMark`（因为它出现在 `printf` 的参数里）。所以：
@@ -273,6 +299,27 @@ export function buildPowerShellProbePayload(nonce) {
 
 用 `\n` 结尾会停在 `>> ` 上不执行，探测永远等不到标记 → `probe()` 返回 `false` → 所有自动执行都变成 `EXEC_UNSUPPORTED`（这正是 TASK-FIX-PS-SHELL 修的缺陷）。
 
+**cmd 分支**（`buildCmdProbePayload()`，0.5.0，行尾必须是 **CR**）：
+
+```js
+export function buildCmdProbePayload(nonce) {
+  return `echo __MT_PROBE_${nonce}__ok\r`;
+}
+```
+
+#### 4.4.1 远端 shell 家族：运行期试出并缓存（0.5.0）
+
+远端 SSH 会话的 `shell.name` 是 `ssh <user>@<host>`，**永远不含 `cmd.exe`** —— 名字猜不出远端是 bash、PowerShell 还是 cmd。旧实现只试名字猜的那一支，SSH 到 Windows 的 `cmd.exe` 时 `printf` / `$?` 都不存在，5 秒拿不到哨兵就判 `EXEC_UNSUPPORTED`，那台机器上 AI 一条命令都执行不了。
+
+所以 `probe()` 改**依次试候选家族**（`familyCandidates()`）：
+
+1. 第一支是 `shellFamilyOf(shellName)` 猜出来的；其余按固定顺序 `bash → powershell → cmd` 补齐（去重）。
+2. **每支超时上限 5000ms**；整轮总预算不超过 `min(timeoutMs, 12000)`。
+3. 任一支在输出里读到自己的 `__MT_PROBE_<nonce>__ok` → 记 `families.set(sessionId, family)`、`capabilities.set(sessionId, "ok")`，立即返回 `true`。
+4. 全部失败 → `capabilities.set(sessionId, "unsupported")`，记 `EXEC_UNSUPPORTED`（文案不变），返回 `false`。
+
+试出的家族缓存在模块内 `families`（sessionId → 家族）里：`run()` 用 `families.get(sessionId) || familyOf(sessionId)` 选 payload；**已知家族的会话只试那一支**，不会每次都试三遍。`dispose(sessionId)` 与 `reset()` 清 `capabilities` 时**必须同步清 `families`**（会话结束别留脏缓存）。
+
 能读到 `__MT_PROBE_<nonce>__ok` → 支持；否则标记 `unsupported`，之后所有自动执行请求直接返回
 `{ ok: false, code: "EXEC_UNSUPPORTED", userText: "这个终端不支持自动执行（可能是 Windows 的 cmd.exe），我把命令列给你，你复制到终端里运行。" }`。
 
@@ -282,6 +329,9 @@ export function buildPowerShellProbePayload(nonce) {
 - PowerShell 分支：探测串回显本身就是 `Write-Output '__MT_PROBE_<nonce>__ok'`，**含完整标记**。
   所以要求标记出现在**不带 `Write-Output` 的行**上（即真被执行后打出来的那一行），
   否则「终端能回显」就会被当成「终端能执行」。
+- cmd 分支：与 bash 同语义（`includes`）。cmd 的探测串是内建 `echo`，回显与真输出同形，
+  两者都说明这一支可用（若只回显不执行，后续 §4.1-cmd 包装串也拿不到 `endMark<数字>`，
+  表现是静默/总超时，而不是家族判错）。
 
 发送 `EXEC_UNSUPPORTED` 时，模型应改为只用文字回答并给出命令列表，不再调 `run_command`。
 
@@ -291,6 +341,7 @@ export function buildPowerShellProbePayload(nonce) {
 - **绝不**把 PTY 原始字节直接塞给模型（必须先 stripAnsi 再截断）
 - 执行期间不改用户的终端尺寸、不发 `pty.resize`
 - bash 分支的包装串/探测串**逐字节冻结**（`test/ai/runner.test.mjs` 有逐字断言）；改 PowerShell 分支不得顺手改 bash
+- 三个家族（bash / powershell / cmd）的选支依据是 §4.4.1 的运行期探测结果，不是 `shell.name` 猜的那个
 
 ### 4.6 已知限制（PowerShell）
 
