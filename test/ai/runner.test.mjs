@@ -1009,7 +1009,7 @@ test("cmd：shellFamilyOf 认 cmd / cmd.exe，且放在 powershell 判断之后"
 test("cmd：buildCmdPayload 用 call echo 取新鲜退出码", () => {
   assert.equal(
     buildCmdPayload("dir", "__S__", "__E__"),
-    "echo __S__\rdir\rcall echo __E__[%ERRORLEVEL%]\r",
+    "ver >nul\recho __S__\rdir\rcall echo __E__[%ERRORLEVEL%]\r",
   );
   // 行尾一律 CR：用 \n 不会被 cmd 当成提交。
   assert.ok(buildCmdPayload("dir", "__S__", "__E__").endsWith("\r"), "必须用 CR 结尾");
@@ -1017,11 +1017,11 @@ test("cmd：buildCmdPayload 用 call echo 取新鲜退出码", () => {
 
 test("cmd：多行命令按行提交，CRLF 先归一成 CR", () => {
   const payload = buildCmdPayload("a\r\nb", "__S__", "__E__");
-  assert.equal(payload, "echo __S__\ra\rb\rcall echo __E__[%ERRORLEVEL%]\r");
+  assert.equal(payload, "ver >nul\recho __S__\ra\rb\rcall echo __E__[%ERRORLEVEL%]\r");
   assert.equal(payload.includes("\n"), false, "不得含裸 \n");
   assert.equal(payload.includes("\r\r"), false, "不得出现双 CR");
   const multi = buildCmdPayload("echo 1\n\necho 2", "__S__", "__E__");
-  assert.equal(multi, "echo __S__\recho 1\r\recho 2\rcall echo __E__[%ERRORLEVEL%]\r");
+  assert.equal(multi, "ver >nul\recho __S__\recho 1\r\recho 2\rcall echo __E__[%ERRORLEVEL%]\r");
 });
 
 test("cmd：buildCmdProbePayload 是 cmd 的 echo 探测串（CR 结尾）", () => {

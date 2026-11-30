@@ -1,0 +1,171 @@
+// cmd.exe 分支输出清洗（0.5.0-R3，N5 + §4.1-cmd）。
+//
+// 全部是**纯字符串断言**，不起 PTY、不连 SSH：这里锁的是 cleanCmdOutput 的三类清洗
+// 与「不误删真实输出」。真实时序由 `.dispatch/0.5.0/r3/probe-final.mjs`
+// （真 SSH→cmd，P1–P10）负责。
+//
+// 背景（为什么需要它，全部真 PTY 实测）：
+//   1. cmd 会把提交的每一行原样回显（`ver >nul` / `echo __MT_S_…__` /
+//      `call echo __MT_E_…__[%ERRORLEVEL%]`），不清掉就把 4000 字符预算花在回显上。
+//   2. PTY 输出里混着 conhost 窗口标题的 OSC 噪声
+//      `ESC ] 0 ; C:\Windows\system32\conhost.exe - <整段历史命令> BEL`：
+//      同一会话连跑 15 条 `echo`，单条 output 从 214 字节涨到 917 字节、
+//      最长一行 96→283 字符（verify2/artifacts/probe-conhost-noise.json）。
+//   3. 起点 / 结束标记行自己也会被回显出来。
+//
+// 关键约束：真实输出一个字节都不能丢（`echo NOISE_SAMPLE` → `NOISE_SAMPLE`）。
+
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { cleanCmdOutput, stripCmdTerminalNoise, stripTerminalNoise } from "../../src/ai/runner.mjs";
+
+const S = "__MT_S_a1b2c3d4e5f6__";
+const E = "__MT_E_a1b2c3d4e5f6__";
+const payloadLines = [
+  "ver >nul",
+  `echo ${S}`,
+  "echo NOISE_SAMPLE",
+  `call echo ${E}[%ERRORLEVEL%]`,
+];
+
+test("1. cleanCmdOutput：删掉 payload 里出现过的回显行（ver >nul / echo 标记 / call echo）", () => {
+  const raw = [
+    "ver >nul",
+    `echo ${S}`,
+    "echo NOISE_SAMPLE",
+    "NOISE_SAMPLE",
+    `call echo ${E}[%ERRORLEVEL%]`,
+  ].join("\n");
+  const out = cleanCmdOutput(raw, { echoLines: payloadLines });
+  assert.equal(out, "NOISE_SAMPLE", `回显必须全删、真输出必须留：${JSON.stringify(out)}`);
+  // 三行回显一行都不许剩。
+  for (const line of ["ver >nul", `echo ${S}`, `call echo ${E}[%ERRORLEVEL%]`]) {
+    assert.equal(out.includes(line), false, `回显行没删干净：${line}`);
+  }
+});
+
+test("2. cleanCmdOutput：删掉「提示符 + 命令回显」形态的行", () => {
+  const raw = [
+    "user@host C:\\Users\\u> ver >nul",
+    "24384@WIN-PC C:\\Windows\\system32>echo NOISE_SAMPLE",
+    "NOISE_SAMPLE",
+    "24384@WIN-PC C:\\Windows\\system32>",
+  ].join("\r\n");
+  const out = cleanCmdOutput(raw, { echoLines: payloadLines });
+  assert.equal(out, "NOISE_SAMPLE", `提示符行必须删、真输出必须留：${JSON.stringify(out)}`);
+});
+
+test("3. cleanCmdOutput：删掉纯起点/结束标记行", () => {
+  const raw = [`${S}`, "REAL_OUTPUT", `${E}[0]`, `${E}[-1]`].join("\n");
+  const out = cleanCmdOutput(raw, { echoLines: [] });
+  assert.equal(out, "REAL_OUTPUT", `标记行必须删：${JSON.stringify(out)}`);
+});
+
+test("4. cleanCmdOutput：保留真实多行输出（行数一致、内容逐字不变）", () => {
+  const real = [
+    " 驱动器 C 中的卷没有标签。",
+    " 卷的序列号是 ABCD-1234",
+    "",
+    " C:\\Users\\u 的目录",
+    "2026/12/01  10:00    <DIR>          .",
+    "2026/12/01  10:00               123 file.txt",
+    "               2 个文件            123 字节",
+  ];
+  const raw = [
+    "ver >nul",
+    `echo ${S}`,
+    "dir",
+    ...real,
+    `call echo ${E}[%ERRORLEVEL%]`,
+    `${E}[0]`,
+  ].join("\r\n");
+  const out = cleanCmdOutput(raw, {
+    // `dir` 本身也是提交过的行，会原样回显 → 也要进 echoLines。
+    echoLines: ["ver >nul", `echo ${S}`, "dir", `call echo ${E}[%ERRORLEVEL%]`],
+  });
+  const outLines = out.split("\n");
+  // 真实输出的**每一行**逐字保留（含空行）、顺序不变。
+  assert.equal(outLines.length, real.length, `行数必须一致：${JSON.stringify(out)}`);
+  for (let i = 0; i < real.length; i += 1) {
+    assert.equal(outLines[i], real[i], `第 ${i} 行真输出被改了`);
+  }
+});
+
+test("5. cleanCmdOutput：空输入 / 非字符串返回空串", () => {
+  assert.equal(cleanCmdOutput(""), "");
+  assert.equal(cleanCmdOutput(undefined), "");
+  assert.equal(cleanCmdOutput(null), "");
+  assert.equal(cleanCmdOutput(123), "");
+});
+
+test("6. stripTerminalNoise：剥掉 conhost 窗口标题的 OSC 噪声（N5 的根因）", () => {
+  // 真 PTY 实测形态：ESC ] 0 ; C:\Windows\system32\conhost.exe - <历史命令> BEL
+  const noisy =
+    "\u001b]0;C:\\Windows\\system32\\conhost.exe - echo A - echo B\u0007" +
+    "NOISE_SAMPLE" +
+    "\u001b]0;C:\\Windows\\system32\\conhost.exe - echo C\u0007";
+  const stripped = stripTerminalNoise(noisy);
+  assert.equal(stripped, "NOISE_SAMPLE", `OSC 必须剥干净：${JSON.stringify(stripped)}`);
+  assert.equal(stripped.includes("conhost.exe"), false, "conhost 残留");
+  assert.equal(stripped.includes("\u001b"), false, "ESC 残留");
+  // cleanCmdOutput 再走一遍也不能把真输出吃掉。
+  assert.equal(cleanCmdOutput(stripped, { echoLines: payloadLines }), "NOISE_SAMPLE");
+});
+
+test("7. cleanCmdOutput：不误删与回显「长得很像」的真实输出", () => {
+  // 回显是 `echo PING_DONE`，真输出是 `PING_DONE` —— 后缀关系，绝不能当碎片删掉。
+  const raw = ["echo PING_DONE", "PING_DONE", "echo PING_DONE_PART1"].join("\n");
+  const out = cleanCmdOutput(raw, { echoLines: ["echo PING_DONE", "echo PING_DONE_PART1"] });
+  assert.equal(out, "PING_DONE", `真输出被误删：${JSON.stringify(out)}`);
+});
+
+test("9. cleanCmdOutput：真 PTY 原始字节回归（P1 实测样本，字节级）", () => {
+  // 这是 .dispatch/0.5.0/r3/probe-final.json 里 P1 的真实 rawTail（逐字照抄）：
+  // cmd 每次重画提示符前发 CSI 光标定位（`ESC [9;1H`），stripTerminalNoise 剥掉后
+  // 提示符就粘在上一行尾巴上；开头还带一个被切碎的提示符残片 `4>`。
+  // 两条都曾让第一版实现输出 `ver >` 而不是 `FIRST`（本卡探针抓到的）。
+  // 注意：`echo FIRST` 的回显就在提示符后面，就这么一行，没有额外一行。
+  const raw =
+    "4>echo __MT_S_a80f3253__\r\n__MT_S_a80f3253__\u001b[9;1H" +
+    "24384@NING C:\\Users\\24384>echo FIRST\r\n" +
+    "FIRST\u001b[12;1H24384@NING C:\\Users\\24384>call echo __MT_E_a80f3253__[%ERRORLEVEL%]\r\n" +
+    "__MT_E_a80f3253__[0]\u001b[15;1H24384@NING C:\\Users\\24384>" +
+    "\u001b]0;C:\\Windows\\system32\\conhost.exe - call  echo __MT_E_a80f3253__[0]\u0007" +
+    "\u001b[?25h";
+  const payload = [
+    "ver >nul",
+    "echo __MT_S_a80f3253__",
+    "echo FIRST",
+    "call echo __MT_E_a80f3253__[%ERRORLEVEL%]",
+  ];
+  const out = cleanCmdOutput(stripCmdTerminalNoise(raw), { echoLines: payload });
+  assert.equal(out, "FIRST", `真 PTY 样本必须清成 FIRST：${JSON.stringify(out)}`);
+  for (const noise of ["conhost.exe", "\u001b", "ver >nul", `call echo`]) {
+    assert.equal(out.includes(noise), false, `噪声没剥干净：${noise}`);
+  }
+});
+
+test("9b. stripCmdTerminalNoise：光标定位串换成换行（而不是像 PS 那样直接删）", () => {
+  // 真 PTY 实测：cmd 每画一行前发 `ESC [12;1H`。直接删会把提示符粘到真输出后面
+  // （`FIRST24384@WIN-PC C:\…>`），`FIRST` 就再也分不出来了。
+  assert.equal(
+    stripCmdTerminalNoise("FIRST\u001b[15;1H24384@WIN-PC C:\\Users"),
+    "FIRST\n24384@WIN-PC C:\\Users",
+  );
+  // PowerShell 那个保持「直接删」（既有行为，既有测试锁定）。
+  assert.equal(stripTerminalNoise("FIRST\u001b[15;1H24384@WIN-PC"), "FIRST24384@WIN-PC");
+  // OSC（conhost 标题）两个都要剥干净。
+  const osc = "A\u001b]0;C:\\conhost.exe - echo X\u0007B";
+  assert.equal(stripCmdTerminalNoise(osc), "AB");
+  assert.equal(stripTerminalNoise(osc), "AB");
+  assert.equal(stripCmdTerminalNoise(undefined), "");
+});
+
+test("10. cleanCmdOutput：提示符残片只在后面跟回显/标记时才丢（不误删真输出）", () => {
+  // `4>` 后面是回显/标记 → 整行都是包装串噪音（真 PTY P1 实测）。
+  assert.equal(cleanCmdOutput("4>echo __MT_S_a1b2__", { echoLines: ["echo __MT_S_a1b2__"] }), "");
+  // 后面是真输出 → 一个字节都不许丢。
+  assert.equal(cleanCmdOutput("4>REAL_OUTPUT", { echoLines: [] }), "4>REAL_OUTPUT");
+});
+
