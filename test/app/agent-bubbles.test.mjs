@@ -1170,3 +1170,20 @@ test("新增10：同一份输入两次 render，行数与顺序都不变（key �
     fake.restore();
   }
 });
+
+test("新增2：气泡在列里按自然高度排（flex: 0 0 auto），否则 40 条会被压成细条、收起态滚不动", () => {
+  const bubbleBlock = blockOf(CSS_STRIPPED, ".agent-bubble");
+  assert.ok(bubbleBlock.length > 0, "缺少 .agent-bubble 规则");
+  assert.match(bubbleBlock, /flex:\s*0\s+0\s+auto/, "气泡必须 flex: 0 0 auto，否则会被列压扁");
+  assert.equal(/\bflex-shrink:\s*[1-9]/.test(bubbleBlock), false, "不许显式允许收缩");
+  assert.equal(
+    /^\s*(height|min-height)\s*:/m.test(bubbleBlock),
+    false,
+    "自然高度，不写死",
+  );
+  assert.match(
+    blockOf(CSS_STRIPPED, ".agent-bubbles"),
+    /flex-direction:\s*column/,
+    "容器一旦不再是 flex 列，这条规则的前提就变了",
+  );
+});
