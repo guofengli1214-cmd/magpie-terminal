@@ -59,6 +59,16 @@ const aiAttachWait = new Map();
 // 0.5.0 F3：最近一次已落盘的 AI 会话 id。整页刷新后 store 是空的，
 // currentServerSessionId() 一定是 null —— 续接只能靠这个记在 localStorage 里的 id。
 const AI_LAST_SESSION_KEY = "magpie.term.aiLastSession";
+// 0.5.0 D2：整页刷新后要把终端标签接回来。
+// 刷新后 store 是空的，open 分支遍历 snapshot.sessions 零次迭代，一个 pty.attach
+// 都不发 → 服务端 10 秒回收 PTY → 在跑的 AI 命令必挂（EXEC_UNSUPPORTED）。
+// 所以把「上一页还开着的终端 id + 当时选中的那个」记在 localStorage 里，open 时补发。
+const TERM_LAST_KEY = "magpie.term.lastTerminals";
+// 首次 open 处理完之前不许写盘：刷新瞬间 store 是空的，subscribe 会先跑一遍，
+// 那时写等于把记录清空，记录一没就再也接不回来了。
+let terminalsRecallDone = false;
+// 刷新前选中的终端 id（只在 store 为空即「真刷新」时用，重连走 store 自己的 activeId）。
+let lastActiveTerminalId = null;
 // 等 attach 回应的最长时间：超过就按「服务端没有这个任务」收尾（服务端 attach 是同步的，
 // 6 秒还没回应只能说明它掉线了 / 根本没收到）。
 const AI_ATTACH_WAIT_MS = 6000;
@@ -414,6 +424,11 @@ function dispatchFrame(frame) {
       }
       terminalView.ensure(id);
       terminalView.replay(id, frame.recentOutput || "");
+      // 0.5.0 D2：刷新后要回到刷新前选中的那个标签，而不是「谁先回来算谁」。
+      if (lastActiveTerminalId && lastActiveTerminalId === id) {
+        store.setActive(id);
+        lastActiveTerminalId = null;
+      }
       if (!store.getSnapshot().activeId || store.getSnapshot().activeId === id) {
         store.setActive(id);
       }
@@ -643,18 +658,29 @@ function handleWsStatus(status) {
     if (health) statusBar.setHealth(health);
 
     const snapshot = store.getSnapshot();
+    // 0.5.0 D2：刷新过（store 为空）时，上一页的终端 id 只能从 localStorage 读回来。
+    const recalled = recallTerminals();
+    // 只有真刷新（store 空）才需要靠记录恢复焦点；重连走 store 自己的 activeId。
+    lastActiveTerminalId = snapshot.sessions.length === 0 ? recalled.activeId : null;
     // 0.3.0：打开页面**不再自动建标签**（终端只能连远程主机）。store 为空就维持
     // 空态，由用户去「主机」里连一台。
     //
     // 重连：store 里还留着 id，说明是短暂断线（而不是刷新）。逐个认领，
     // 让服务端取消孤儿回收定时器。
+    // 0.5.0 D2：这里与下面的补发都是同一件事，统一走 sendPtyAttach。
     for (const session of snapshot.sessions) {
       if (session.status === "exited" || session.status === "error") continue;
-      if (resumePendingIds.has(session.id)) continue;
-      resumePendingIds.add(session.id);
-      const sent = wsClient.send({ type: "pty.attach", id: session.id });
-      if (!sent) resumePendingIds.delete(session.id);
+      sendPtyAttach(session.id);
     }
+    // 0.5.0 D2：刷新前还开着的终端，逐个补发 attach。服务端找不到会回
+    // pty.error{SESSION_GONE}，case 分支会提示一句并收尾，不会卡住。
+    // （依然走 sendPtyAttach：与上面同一套去重与失败回滚。）
+    for (const id of recalled.ids) {
+      if (store.getSession(id)) continue; // 上面已经发过了
+      sendPtyAttach(id);
+    }
+    // 到这里记录已经读出来并派发完了，之后才允许回写（见 rememberTerminals 的注释）。
+    terminalsRecallDone = true;
 
     // 0.4.0 需求 6：AI 任务与 socket 解耦（服务端 F2），重连后要把输出流接管回来。
     // 0.5.0 F3：候选集从一个变成两个 —— 当前会话的已落盘 id，加上「上次落盘的会话 id」
@@ -854,6 +880,55 @@ function recallAiSession() {
   } catch {
     return null;
   }
+}
+
+/**
+ * 把当前还开着的终端 id 写进 localStorage（0.5.0 D2）。
+ *
+ * 只在 terminalsRecallDone 为真之后才写：刷新瞬间 store 是空的，
+ * 那时写盘会先把自己刚读到的记录抹掉。
+ */
+function rememberTerminals() {
+  if (!terminalsRecallDone) return;
+  try {
+    const snapshot = store.getSnapshot();
+    const ids = snapshot.sessions
+      .filter((session) => session.status !== "exited" && session.status !== "error")
+      .map((session) => session.id);
+    window.localStorage.setItem(
+      TERM_LAST_KEY,
+      JSON.stringify({ ids, activeId: snapshot.activeId || null }),
+    );
+  } catch {
+    // localStorage 用不了（沙箱）就退化成「刷新后标签不恢复」，不影响其它功能。
+  }
+}
+
+/** 读回上次的终端 id 列表与选中的那个（0.5.0 D2）。坏数据一律当空。 */
+function recallTerminals() {
+  try {
+    const raw = window.localStorage.getItem(TERM_LAST_KEY);
+    if (!raw) return { ids: [], activeId: null };
+    const parsed = JSON.parse(raw);
+    const ids =
+      parsed && Array.isArray(parsed.ids)
+        ? parsed.ids.filter((id) => typeof id === "string" && id.length > 0)
+        : [];
+    const activeId = parsed && typeof parsed.activeId === "string" ? parsed.activeId : null;
+    return { ids, activeId };
+  } catch {
+    return { ids: [], activeId: null };
+  }
+}
+
+/** pty.attach 的唯一发送点：同一 id 不重复发，发送失败回滚登记（0.5.0 D2）。 */
+function sendPtyAttach(id) {
+  // 幂等：open 分支的两轮遍历可能碰到同一个 id，发之前先查登记。
+  if (!id || resumePendingIds.has(id)) return false;
+  resumePendingIds.add(id);
+  const sent = wsClient.send({ type: "pty.attach", id });
+  if (!sent) resumePendingIds.delete(id);
+  return sent;
 }
 
 /**
@@ -1833,6 +1908,7 @@ function init() {
     }
     const open = snapshot.aiOpen === true;
     if (root.getAttribute("data-ai-open") !== (open ? "true" : "false")) applyAiOpen(open);
+    rememberTerminals();
   });
 
   // 探针钩子：让 CDP 能用构造好的 snapshot 直接画一遍气泡（不进真实模型）。
