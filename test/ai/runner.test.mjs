@@ -679,6 +679,117 @@ test("并发：同一会话第二次 run 直接 BUSY_SESSION（不排队、不�
   await first;
 });
 
+// ------------------------------------------- 0.5.0-R3C：占位必须早于 probe 的 await
+// 缺陷：忙检查（active.has）与占位（active.set）之间隔着 `await probe(sessionId)`。
+// 两条 run() 同时进来时双方都能通过检查，各自 await probe，然后都 active.set + 都往
+// 同一个 PTY 写载荷 → 两条命令在同一 shell 里交错，splitBuffer 看到的是混在一起的字节流。
+// 真实触发路径：AI SDK 一个 step 里返回多个 tool call 时默认并发执行，模型只要一步给出
+// 两条 run_command 就会踩中。下面四条是回归锁。
+
+test("0.5.0-R3C 并发：不 await sleep 直接连发两条，第二条必须 BUSY_SESSION", async () => {
+  // 改之前这里是竞态：两条都过忙检查、都 await probe、都写载荷，second.code === undefined。
+  const { registry, runner } = makeRunner({ quietMs: 400, minWaitMs: 20, timeoutMs: 3000 });
+  autoProbe(registry);
+  // 用带结束标记的剧本（silent 只会回声，最终是 EXEC_QUIET，退出码为 null）。
+  autoCommand(registry, { command: "long", chunks: ["long-output\r\n"], exitCode: 0 });
+  const writesBefore = registry.writes.length;
+  const first = runner.run({ sessionId: "s1", command: "long" });
+  const second = await runner.run({ sessionId: "s1", command: "other" });
+  assert.equal(second.ok, false);
+  assert.equal(second.code, "BUSY_SESSION");
+  // 第二条第 1 个微任务就被拒：注册表里只能看到第一条的探测 + 命令载荷，没有第二条的。
+  await flush();
+  const payloads = registry.writes.slice(writesBefore).map((w) => w.data);
+  assert.equal(payloads.some((data) => data.includes("other")), false, "第二条命令不得写进 PTY");
+  const firstResult = await first;
+  assert.equal(firstResult.ok, true);
+  assert.equal(firstResult.exitCode, 0);
+});
+
+test("0.5.0-R3C 并发：占位在 probe 期间就生效（慢探测时第二条也拿 BUSY_SESSION）", async () => {
+  // registry 不回 probe 标记 → 第一支探测吃满 probeTimeoutMs（这里 400ms）。
+  // 第一支是 bash（shellNameResolver 默认给空 → familyCandidates 以 bash 打头）。
+  const registry = new FakeRegistry();
+  registry.add("s1");
+  const runner = createCommandRunner({
+    remote: registry,
+    quietMs: 120,
+    minWaitMs: 20,
+    timeoutMs: 5000,
+    probeTimeoutMs: 400,
+    quietPolicy: "settle",
+    log: () => {},
+  });
+  runner.setSessionResolver((id) => (registry.get(id) ? "remote" : null));
+  let probeWrites = 0;
+  registry.on("write", ({ data }) => {
+    if (/__MT_PROBE_/.test(data)) probeWrites += 1;
+  });
+  autoCommand(registry, "silent");
+
+  const first = runner.run({ sessionId: "s1", command: "hung" });
+  // 等到第一支探测已经写出去（说明 run() 已经走过忙检查、正卡在 await probe）。
+  const t0 = Date.now();
+  while (probeWrites === 0 && Date.now() - t0 < 1000) await flush();
+  assert.ok(probeWrites > 0, "第一条必须已经进入探测阶段");
+  assert.equal(
+    registry.writes.filter((w) => w.data.includes("hung")).length,
+    0,
+    "探测期间第一条还没写命令载荷",
+  );
+
+  const second = await runner.run({ sessionId: "s1", command: "during-probe" });
+  assert.equal(second.code, "BUSY_SESSION");
+
+  // 第一条不能被自己的占位锁死：探测全失败后依次下结论（EXEC_UNSUPPORTED），且占位已释放。
+  const firstResult = await first;
+  assert.equal(firstResult.ok, false);
+  assert.equal(firstResult.code, "EXEC_UNSUPPORTED");
+  const after = await runner.run({ sessionId: "s1", command: "after-probe" });
+  assert.notEqual(after.code, "BUSY_SESSION", "探测结束后占位必须已释放");
+});
+
+test("0.5.0-R3C 探测失败：占位要释放，随后的 run 不得 BUSY_SESSION", async () => {
+  const { registry, runner } = makeRunner({ quietMs: 120, minWaitMs: 20, timeoutMs: 3000, probeTimeoutMs: 60 });
+  // 先让 probe 全失败（一支都不回标记 → 每支吃满 60ms）
+  const unsupported = await runner.run({ sessionId: "s1", command: "first" });
+  assert.equal(unsupported.code, "EXEC_UNSUPPORTED");
+
+  // 紧接着再发一条：能力探测结果已缓存为 unsupported，但**绝不能是 BUSY_SESSION**
+  // —— 那只能说明失败路径忘了 active.delete，会话被永久卡忙。
+  const again = await runner.run({ sessionId: "s1", command: "second" });
+  assert.notEqual(again.code, "BUSY_SESSION", "失败路径必须释放占位");
+  assert.equal(again.code, "EXEC_UNSUPPORTED", "能力缓存为 unsupported，第二次仍走 EXEC_UNSUPPORTED");
+
+  // 能力缓存里现在钉着 unsupported（产品行为：每会话只探测一次），用仅供测试的 reset()
+  // 把它清掉，再确认同一会话能恢复正常执行 —— 即失败路径没留下别的残留。
+  runner.reset();
+  autoProbe(registry);
+  autoCommand(registry, { command: "third", chunks: ["third-output\r\n"], exitCode: 0 });
+  const result = await runner.run({ sessionId: "s1", command: "third" });
+  assert.notEqual(result.code, "BUSY_SESSION", "失败路径必须释放占位");
+  assert.equal(result.ok, true);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.output, "third-output");
+});
+
+test("0.5.0-R3C 会话消失：registry 拿不到就释放占位，随后的 run 不得 BUSY_SESSION", async () => {
+  const { registry, runner } = makeRunner();
+  autoProbe(registry);
+  autoCommand(registry, { command: "later", chunks: ["later-output\r\n"], exitCode: 0 });
+  // remote 有、registry.get 为空 → SESSION_GONE（占位已 set 过，必须释放）
+  const gone = await runner.run({ sessionId: "s-missing", command: "x" });
+  assert.equal(gone.code, "SESSION_GONE");
+  assert.equal(
+    (await runner.run({ sessionId: "s-missing", command: "y" })).code,
+    "SESSION_GONE",
+    "第二次也应是 SESSION_GONE（不是 BUSY_SESSION，说明占位已释放）",
+  );
+  const ok = await runner.run({ sessionId: "s1", command: "later" });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.output, "later-output");
+});
+
 // ------------------------------------------------- 修复 1（M1）：自适应静默阈值
 // TASK-V3-D-FIX1：静默阈值 = quietMs × DEFAULT_QUIET_FACTOR（默认 1000 × 3 = 3000ms），
 // 「还没收到任何输出」和「收到过输出后」用同一个阈值；minWaitMs 与总超时都不变。
