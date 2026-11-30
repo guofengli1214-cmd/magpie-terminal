@@ -371,7 +371,7 @@ export default function createAgentBubbles(options = {}) {
    * 结构：agent-bubble[data-kind][data-status?]
    *         → bubble-head（你/AI · 符号 · 类型标签）
    *         → bubble-body（正文，收起态由 CSS 藏起来）
-   *         → bubble-actions（只有确认卡有：执行 / 跳过）
+   *         → bubble-actions（只有确认卡有：执行 / 剩下的都自动执行 / 跳过）
    */
   function buildBubble(spec) {
     const node = el("div", {
@@ -393,7 +393,9 @@ export default function createAgentBubbles(options = {}) {
 
     const row = { node, head, who, glyph, tag, body, sig: signatureOf(spec) };
 
-    // 只有确认卡气泡带按钮：动作永远只有「执行 / 跳过」两个（scope=once，与抽屉默认一致）。
+    // 只有确认卡气泡带按钮：执行 / 剩下的都自动执行 / 跳过（与抽屉同一套 payload）。
+    // 0.5.0 缺陷 Y：走查里用户在气泡上一条条点了 165 次，因为这里没有 rest。
+    // 「执行」与「跳过」仍是 scope=once，与抽屉默认一致。
     if (spec.kind === "approval") {
       const approvalId = spec.approval ? spec.approval.approvalId : undefined;
       const actions = el("div", { className: "bubble-actions" });
@@ -401,6 +403,11 @@ export default function createAgentBubbles(options = {}) {
         "button",
         { type: "button", "data-role": "bubble-approve", className: "bubble-btn" },
         "执行",
+      );
+      const rest = el(
+        "button",
+        { type: "button", "data-role": "bubble-rest", className: "bubble-btn" },
+        "剩下的都自动执行",
       );
       const skip = el(
         "button",
@@ -410,10 +417,14 @@ export default function createAgentBubbles(options = {}) {
       approve.addEventListener("click", () =>
         safeApprove({ approvalId, approved: true, scope: "once" }),
       );
+      rest.addEventListener("click", () =>
+        safeApprove({ approvalId, approved: true, scope: "rest" }),
+      );
       skip.addEventListener("click", () =>
         safeApprove({ approvalId, approved: false, scope: "once" }),
       );
-      actions.append(approve, skip);
+      // 顺序与抽屉一致：执行 / 剩下的都自动执行 / 跳过。
+      actions.append(approve, rest, skip);
       node.append(actions);
       // 记住这条审批是谁：渲染与点击之间可能来新帧，靠它回传正确的 approvalId。
       if (approvalId) node.dataset.approvalId = String(approvalId);

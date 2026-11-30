@@ -13,8 +13,8 @@
 //       status, taskId, requestId, error,
 //       turns: [ { round, question, summary, reasoning, streamText,
 //                  steps: [{stepId,index,kind,status,command,why,output,exitCode,durationMs,userText}] } ],
-//       pendingApprovals: [ {approvalId, stepId, round, command, why, risk, effect, confirmWhy, reversible,
-//                            reviewModel, reviewReason, reviewHit, justification} ],
+//       pendingApprovals: [ {approvalId, stepId, round, command, why, kind, path, diff, risk, effect, confirmWhy,
+//                            reversible, reviewModel, reviewReason, reviewHit, justification} ],
 //       // TASK-FIX17-J R5：正在审阅的那一步（null = 没在审）。
 //       reviewing: { stepId, since } | null,
 //     }>
@@ -930,6 +930,9 @@ export default function createAgentStore() {
         found.step.status = "awaiting";
         if (typeof frame.command === "string" && frame.command) found.step.command = frame.command;
         if (typeof frame.why === "string" && frame.why) found.step.why = frame.why;
+        if (frame.kind === "edit") found.step.kind = "edit";
+        if (typeof frame.path === "string" && frame.path) found.step.editPath = frame.path;
+        if (frame.diff && typeof frame.diff === "object") found.step.diff = frame.diff;
       }
       if (session.pendingApprovals.some((item) => item.approvalId === frame.approvalId)) return null;
       const approval = {
@@ -938,6 +941,11 @@ export default function createAgentStore() {
         round: found.turn ? found.turn.round : (lastTurn(session) ? lastTurn(session).round : 1),
         command: typeof frame.command === "string" ? frame.command : "",
         why: typeof frame.why === "string" ? frame.why : "",
+        // 0.5.0 缺陷 X：服务端 approvalFrame 早就带 kind/path/diff（改文件的确认卡），
+        // 这里漏收过——结果确认卡退化成「空白命令卡」，diff 与「要你确认改文件」都丢了。
+        kind: frame.kind === "edit" ? "edit" : "command",
+        path: typeof frame.path === "string" && frame.path.length > 0 ? frame.path : null,
+        diff: frame.diff && typeof frame.diff === "object" ? frame.diff : null,
         risk: ["safe", "caution", "danger"].includes(frame.risk) ? frame.risk : null,
         effect: typeof frame.effect === "string" && frame.effect.length > 0 ? frame.effect : null,
         confirmWhy: typeof frame.confirmWhy === "string" && frame.confirmWhy.length > 0 ? frame.confirmWhy : null,

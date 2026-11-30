@@ -633,6 +633,16 @@ button[disabled] {
   color: var(--term-muted);
 }
 
+[data-role="agent-approval"] .approval-path {
+  margin: 0;
+  font-family: var(--term-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--term-fg-2);
+  word-break: break-all;
+  user-select: all;
+}
+
 /* 「在确认卡上常显 AI 的效果评估」开启后出现在按钮上方的一行。 */
 [data-role="agent-approval"] .approval-effect {
   margin: 0;
@@ -5058,6 +5068,10 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
 [data-role="bubble-approve"] {
   border-color: color-mix(in srgb, var(--term-ok) 50%, transparent);
   color: var(--term-ok);
+}
+[data-role="bubble-rest"] {
+  border-color: var(--term-line-2);
+  color: var(--term-fg-2);
 }
 
 /* 审阅角标 / 自动放行理由：一句话，四态只用颜色区分（data-review = safe / caution / danger / none，

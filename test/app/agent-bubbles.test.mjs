@@ -402,11 +402,13 @@ test("R2：状态符号表逐字（pending · / running ◐ / awaiting ! / done 
   assert.match(BUBBLES_CODE, /const MAX_BUBBLES = 40;/);
 });
 
-test("R2：只有 approval 气泡带按钮（执行 / 跳过 + data-role 逐字）", async () => {
+test("R2：只有 approval 气泡带按钮（执行 / 剩下的都自动执行 / 跳过 + data-role 逐字）", async () => {
   assert.match(BUBBLES_CODE, /if \(spec\.kind === "approval"\)\s*\{/);
   assert.ok(BUBBLES_JS.includes('"data-role": "bubble-approve"'));
+  assert.ok(BUBBLES_JS.includes('"data-role": "bubble-rest"'));
   assert.ok(BUBBLES_JS.includes('"data-role": "bubble-skip"'));
   assert.ok(BUBBLES_JS.includes('"执行"'));
+  assert.ok(BUBBLES_JS.includes('"剩下的都自动执行"'));
   assert.ok(BUBBLES_JS.includes('"跳过"'));
 
   const fake = installFakeDocument();
@@ -422,11 +424,13 @@ test("R2：只有 approval 气泡带按钮（执行 / 跳过 + data-role 逐字�
     const actions = inBubble(approval, ".bubble-actions");
     assert.ok(actions, "审批气泡必须有 .bubble-actions");
     const buttons = actions.querySelectorAll?.(".bubble-btn") || [];
-    assert.equal(buttons.length, 2, "只有两个按钮");
+    assert.equal(buttons.length, 3, "执行 / 剩下的都自动执行 / 跳过");
     assert.equal(actions.children[0].getAttribute("data-role"), "bubble-approve");
     assert.equal(actions.children[0].textContent, "执行");
-    assert.equal(actions.children[1].getAttribute("data-role"), "bubble-skip");
-    assert.equal(actions.children[1].textContent, "跳过");
+    assert.equal(actions.children[1].getAttribute("data-role"), "bubble-rest");
+    assert.equal(actions.children[1].textContent, "剩下的都自动执行");
+    assert.equal(actions.children[2].getAttribute("data-role"), "bubble-skip");
+    assert.equal(actions.children[2].textContent, "跳过");
     // 其它 kind 一条都不许带按钮。
     const others = root.children.filter((node) => node.dataset.kind !== "approval");
     for (const node of others) assert.equal(inBubble(node, ".bubble-actions"), null);
@@ -558,13 +562,55 @@ test("R3：最多 40 条（超了从最早的丢，最后一条永远留下）",
   }
 });
 
+test("缺陷X：改文件确认卡显示「要你确认改文件」+ 路径 + diff 块（真跑）", async () => {
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    const diff = {
+      hunks: [
+        { op: "ctx", text: "第一行" },
+        { op: "del", text: "旧" },
+        { op: "add", text: "新" },
+      ],
+      added: 1,
+      removed: 1,
+      truncated: false,
+    };
+    bubble.render(
+      snapshot({
+        sessionPending: [
+          { approvalId: "ae1", stepId: "st1", round: 1, kind: "edit", path: "/tmp/a.txt", diff, command: "", why: "改一行" },
+        ],
+      }),
+    );
+    const approval = root.children.find((node) => node.dataset.kind === "approval");
+    assert.ok(approval, "应当有审批气泡");
+    const tag = inBubble(approval, ".bubble-tag");
+    assert.equal(tag.textContent, "要你确认改文件");
+    const cmd = inBubble(approval, ".bubble-command");
+    assert.equal(cmd.textContent, "/tmp/a.txt", "没有命令时头行用文件路径");
+    const box = inBubble(approval, ".bubble-diff");
+    assert.ok(box, "改文件确认卡必须带 diff 块");
+    // fake DOM 的 querySelector 只认 class：diff 行是 span.diff-line.diff-add / .diff-del。
+    assert.ok(inBubble(box, ".diff-add"), "要有增行");
+    assert.ok(inBubble(box, ".diff-del"), "要有删行");
+  } finally {
+    fake.restore();
+  }
+});
+
 /* ================================================================ R4 审批 */
 
-test("R4：执行 / 跳过分别带 approved: true / false，scope 固定 once", () => {
+test("R4：执行 / 剩下的都自动执行 / 跳过 三个按钮的 payload 逐字", () => {
   assert.match(
     BUBBLES_CODE,
     /safeApprove\(\{ approvalId, approved: true, scope: "once" \}\)/,
     "执行必须 approved:true + scope:once",
+  );
+  assert.match(
+    BUBBLES_CODE,
+    /safeApprove\(\{ approvalId, approved: true, scope: "rest" \}\)/,
+    "剩下的都自动执行必须 approved:true + scope:rest",
   );
   assert.match(
     BUBBLES_CODE,
@@ -601,8 +647,10 @@ test("R4：safeApprove 调注入的 onApprove；返回 false 时明确提示（�
     const actions = inBubble(approval, ".bubble-actions");
     actions.children[0].dispatch("click");
     actions.children[1].dispatch("click");
+    actions.children[2].dispatch("click");
     assert.deepEqual(calls, [
       { approvalId: "ap-7", approved: true, scope: "once" },
+      { approvalId: "ap-7", approved: true, scope: "rest" },
       { approvalId: "ap-7", approved: false, scope: "once" },
     ]);
     assert.deepEqual(notices, [], "成功时不许提示失败");
@@ -700,6 +748,7 @@ test("R7：气泡列段头逐字存在，且选择器都归本段（不再要求
       /^\[data-role="app"\]/.test(selector) ||
       /^\[data-role="main"\]/.test(selector) ||
       /^\[data-role="bubble-approve"\]/.test(selector) ||
+      /^\[data-role="bubble-rest"\]/.test(selector) ||
       /^\.agent-bubbles:hover/.test(selector);
     assert.ok(ok, `气泡段里出现了不该在这里的选择器：${selector}`);
   }
