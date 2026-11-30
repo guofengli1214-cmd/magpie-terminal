@@ -47,7 +47,7 @@ import { saveTextToDir } from "../fs/export.mjs";
 import { readMagpieSettings, normalizeAccent } from "../config/magpie-settings.mjs";
 import { detectInstallKind } from "../config/install-kind.mjs";
 import { checkForUpdate, normalizeRepository } from "../config/update-check.mjs";
-import { TITLE_MAX, createSessionStore } from "../ai/sessions.mjs";
+import { TITLE_MAX, createSessionStore, reconcileOrphanSessions } from "../ai/sessions.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VERSION = "0.1.0";
@@ -926,6 +926,17 @@ export async function startServer(options = {}) {
   let wsHandle = null;
   // TASK-V4-H §5.1：AI 会话存储（REST 与 WS 共用一个实例，写链才能串行）。
   const aiSessions = options.aiSessions || createSessionStore({ log });
+  /**
+   * 0.5.0 需求 2.2：启动时把「没人跑」的残留 open 会话收尾成 stopped。
+   *
+   * 时机：会话存储建好之后、`server.listen` 之前 —— 端口一开，前端就会拉会话列表，
+   * 那时状态必须已经是收尾后的。注入了 `options.aiSessions` 的测试可以用
+   * `skipReconcile: true` 跳过（自己造会话的用例不希望被改状态）。
+   * 收尾自身不抛（单条失败只记日志）。
+   */
+  if (options.skipReconcile !== true) {
+    await reconcileOrphanSessions(aiSessions, { log });
+  }
 
   /**
    * bridge 上报的主题令牌缓存（`POST /api/theme/bridge` 写，`GET /api/theme` 读）。

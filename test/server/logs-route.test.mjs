@@ -32,7 +32,9 @@ async function startIsolatedService() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fix17e-route-"));
   process.env[LOG_DIR_ENV] = dir;
   const port = await freePort();
-  const handle = await startServer({ port });
+  // 这组用例只隔离了日志目录（配置目录是真实的），启动收尾会去写用户真
+  // `~/.config/magpie-terminal/ai-sessions/` —— 单测绝不能碰用户数据，所以跳过。
+  const handle = await startServer({ port, skipReconcile: true });
   return {
     dir,
     handle,
@@ -277,7 +279,8 @@ test("R2：日志目录不可用时服务照常启动，日志降级为 stdout�
   const port = await freePort();
   const stdout = [];
   const warns = [];
-  const handle = await startServer({ port });
+  // 同上：配置目录未隔离，启动收尾会写用户真会话目录 —— 跳过。
+  const handle = await startServer({ port, skipReconcile: true });
   const writes = [];
   const originalWarn = console.warn;
   console.warn = (message) => writes.push(String(message));

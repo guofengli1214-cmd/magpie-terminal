@@ -84,6 +84,8 @@ export function summarize(session, currentId) {
     hostAddr: session.hostAddr,
     status: session.status,
     messageCount: messages.length,
+    // 0.5.0 需求 2.3：前面的消息被裁掉了多少轮 —— 前端的轮次要用它偏移。
+    roundOffset: Number(session.roundOffset) >= 0 ? Math.floor(Number(session.roundOffset)) : 0,
     current: Boolean(currentId) && session.id === currentId,
   };
 }
@@ -140,6 +142,8 @@ function normalizeSession(raw, id) {
     messages,
     steps,
     status: source.status === "stopped" ? "stopped" : "open",
+    // 0.5.0 需求 2.3：被裁剪掉的轮次从哪开始。旧文件没这个字段 → 0。
+    roundOffset: Number(source.roundOffset) >= 0 ? Math.floor(Number(source.roundOffset)) : 0,
     trimNote: typeof source.trimNote === "string" && source.trimNote.length > 0 ? source.trimNote : null,
   };
 }
@@ -185,12 +189,25 @@ function fitDiff(value) {
 export function trimSession(session) {
   let trimmed = false;
   const messages = Array.isArray(session.messages) ? session.messages : [];
+  // 0.5.0 需求 2.3：记下被裁掉的最小轮次 —— 前端拿到的是「剩下的轮次」，
+  // 没有这个偏移就会把第 30 轮显示成第 1 轮。
+  let minDroppedRound = null;
+  const noteDropped = (dropped) => {
+    for (const item of dropped) {
+      const value = Number(item && item.round);
+      if (!Number.isFinite(value) || value <= 0) continue;
+      if (minDroppedRound === null || value < minDroppedRound) minDroppedRound = value;
+    }
+  };
   if (messages.length > MAX_MESSAGES) {
+    const dropped = messages.slice(0, messages.length - TRIM_KEEP_MESSAGES);
+    noteDropped(dropped);
     session.messages = messages.slice(messages.length - TRIM_KEEP_MESSAGES);
     trimmed = true;
   }
   if (trimmed || byteLength(session) > MAX_SESSION_BYTES) {
     if (session.messages.length > TRIM_KEEP_MESSAGES) {
+      noteDropped(session.messages.slice(0, session.messages.length - TRIM_KEEP_MESSAGES));
       session.messages = session.messages.slice(session.messages.length - TRIM_KEEP_MESSAGES);
       trimmed = true;
     }
@@ -218,9 +235,15 @@ export function trimSession(session) {
     }
     // 还超就从最旧的开始丢（至少留 1 条，不然会话看起来是空的）。
     while (byteLength(session) > MAX_SESSION_BYTES && session.messages.length > 1) {
+      noteDropped(session.messages.slice(0, 1));
       session.messages.shift();
       trimmed = true;
     }
+  }
+  if (minDroppedRound !== null) {
+    // 被裁掉的最小轮次 - 1 = 剩下的对话前面一共少了几轮。只增不减：
+    // 同一会话被裁多次时取最大的那个偏移，不能把已记录的偏移改小。
+    session.roundOffset = Math.max(Number(session.roundOffset) || 0, minDroppedRound - 1);
   }
   if (trimmed) {
     session.trimNote = `更早的对话已裁剪，只保留最近 ${TRIM_KEEP_MESSAGES} 条消息（文件上限 ${Math.round(
@@ -481,9 +504,12 @@ export function createSessionStore(opts = {}) {
     const role = ROLES.has(input.role) ? input.role : "tool";
     return mutate(id, (session) => {
       const at = Number.isFinite(input.at) ? input.at : now();
+      // 0.5.0 需求 2.3：裁剪过的会话前面已经少了几轮（roundOffset），
+      // 默认轮次要从那个偏移接着数，否则重开裁剪过的会话又重新从第 1 轮说起。
+      const offset = Number(session.roundOffset) >= 0 ? Math.floor(Number(session.roundOffset)) : 0;
       const round = Number.isFinite(input.round)
         ? input.round
-        : session.messages.filter((item) => item.role === "user").length + (role === "user" ? 1 : 0);
+        : session.messages.filter((item) => item.role === "user").length + (role === "user" ? 1 : 0) + offset;
       session.messages.push({
         role,
         text: text(input.text),
@@ -579,6 +605,31 @@ export function createSessionStore(opts = {}) {
   }
 
   /**
+   * 收尾一条「进程重启后没人跑」的会话（0.5.0 需求 2.2）。
+   *
+   * 为什么要一个 store 内部入口而不是外面 setStatus + 自己拼文件：
+   * `status` 与 `trimNote` 必须**在同一次原子写**里落地（写链内部做），
+   * 外面拼路径又得开一个写链，两个写链交错就能把状态改回去。
+   *
+   * @param {string} id
+   * @param {string} note 追加到 `trimNote` 尾部的说明（不覆盖原有内容）
+   * @returns {Promise<{ok:boolean, changed:boolean}>}
+   */
+  async function closeOrphan(id, note) {
+    const extra = typeof note === "string" && note.trim().length > 0 ? note.trim() : "";
+    const updated = await mutate(id, (session) => {
+      const wasOpen = session.status !== "stopped";
+      session.status = "stopped";
+      if (extra.length > 0) {
+        const previous = typeof session.trimNote === "string" ? session.trimNote.trim() : "";
+        session.trimNote = previous.length > 0 ? (previous.includes(extra) ? previous : `${previous} ${extra}`) : extra;
+      }
+      return wasOpen || extra.length > 0 ? session : null;
+    });
+    return { ok: Boolean(updated), changed: Boolean(updated) };
+  }
+
+  /**
    * 删除。正在跑的会话拒绝（409 SESSION_BUSY，卡片 §5.4）。
    * @returns {Promise<{ok:boolean, code?:string, userText?:string}>}
    */
@@ -626,10 +677,82 @@ export function createSessionStore(opts = {}) {
     upsertStep,
     renameSession,
     setStatus,
+    closeOrphan,
     deleteSession,
     markBusy,
     isBusy,
     prune,
     flush,
   };
+}
+
+/** 启动收尾时追加到 `trimNote` 的那句话（0.5.0 需求 2.2）。 */
+export const RECONCILE_NOTE = "进程重启后收尾（原状态 open）";
+
+/**
+ * 把「没人跑」的 `open` 会话收尾成 `stopped`（0.5.0 需求 2.2）。
+ *
+ * 为什么要在启动时做：服务端进程被杀 / 重启之后，磁盘上那些 `status:"open"`
+ * 的会话其实已经没有执行者了。不收尾的话前端的「是否在跑」判断永远失真
+ * （重启后看到一堆「还开着」的旧会话）。
+ *
+ * 三条不动的：`status !== "open"`、`opts.keep` 里的 id、`store.isBusy(id) === true`
+ * （真有任务在跑的会话不能被误判成孤儿）。
+ *
+ * 容错：目录不存在 / 会话文件损坏 / 单条写盘失败都只记日志，绝不抛 ——
+ * 启动流程不能因为一条坏会话起不来。
+ *
+ * @param {object} store createSessionStore() 的返回值
+ * @param {{log?:Function, keep?:Set<string>}} [opts]
+ * @returns {Promise<{closed:number, ids:string[]}>}
+ */
+export async function reconcileOrphanSessions(store, opts = {}) {
+  const log = typeof opts.log === "function" ? opts.log : () => {};
+  const keep = opts.keep instanceof Set ? opts.keep : new Set();
+  const ids = [];
+  if (!store || typeof store.listSessions !== "function") return { closed: 0, ids };
+  let sessions = [];
+  try {
+    sessions = await store.listSessions();
+  } catch (err) {
+    log({
+      level: "warn",
+      code: "AI_SESSION_RECONCILE_FAILED",
+      msg: "cannot list ai sessions; skip reconcile",
+      err,
+    });
+    return { closed: 0, ids };
+  }
+  for (const session of Array.isArray(sessions) ? sessions : []) {
+    const id = session && typeof session.id === "string" ? session.id : "";
+    if (!id) continue;
+    if (session.status === "stopped") continue;
+    if (keep.has(id)) continue;
+    let busy = false;
+    try {
+      busy = typeof store.isBusy === "function" && store.isBusy(id) === true;
+    } catch {
+      busy = false;
+    }
+    if (busy) continue;
+    try {
+      if (typeof store.closeOrphan === "function") {
+        await store.closeOrphan(id, RECONCILE_NOTE);
+      } else {
+        // 老 store / 测试桩：退回只有状态的那条路（不拼路径、不写 trimNote）。
+        await store.setStatus(id, "stopped");
+      }
+      ids.push(id);
+      log({ code: "AI_SESSION_RECONCILED", id });
+    } catch (err) {
+      log({
+        level: "warn",
+        code: "AI_SESSION_RECONCILE_FAILED",
+        msg: "cannot reconcile one ai session",
+        sessionId: id,
+        err,
+      });
+    }
+  }
+  return { closed: ids.length, ids };
 }

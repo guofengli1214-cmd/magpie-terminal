@@ -579,3 +579,112 @@ test("b10fix：缺 why / exitCode / durationMs 的老调用方不覆盖已有值
     assert.equal(last.durationMs, 9);
   });
 });
+
+/* ========================= 0.5.0 需求 2.3：roundOffset ========================= */
+
+test("0.5.0：trimSession 裁掉消息后 roundOffset = 被裁掉的最小 round - 1", () => {
+  // 卡片 §2.3 的公式是 `minDroppedRound - 1`。为了让这个值不是 0（能从 round 1
+  // 开始的会话永远只能得 0），这条用例把轮次从 100 开始：260 条 round 100..359，
+  // 裁到最近 40 条 = 丢掉 round 100..319，所以最小被裁轮次是 100 → 偏移 99。
+  const firstRound = 100;
+  const total = MAX_MESSAGES + 60;
+  const session = {
+    id: "s-round-offset",
+    title: "t",
+    createdAt: 1,
+    updatedAt: 1,
+    terminalId: "x",
+    terminalKind: "local",
+    shell: "bash",
+    hostId: null,
+    hostName: null,
+    hostAddr: null,
+    messages: Array.from({ length: total }, (_item, index) => ({
+      role: "user",
+      text: `m${index}`,
+      at: 1,
+      reasoning: null,
+      round: firstRound + index,
+    })),
+    steps: [],
+    status: "open",
+    roundOffset: 0,
+    trimNote: null,
+  };
+  assert.equal(trimSession(session), true);
+  assert.equal(session.messages.length, TRIM_KEEP_MESSAGES);
+  assert.equal(session.messages[0].round, firstRound + total - TRIM_KEEP_MESSAGES);
+  assert.equal(
+    session.roundOffset,
+    firstRound - 1,
+    `roundOffset 应等于被裁掉的最小 round - 1（实际 ${session.roundOffset}）`,
+  );
+
+  // 没裁掉东西时不许动 roundOffset（旧会话本来就有偏移，不能被清零）。
+  const untouched = {
+    id: "s-no-trim",
+    title: "t",
+    createdAt: 1,
+    updatedAt: 1,
+    terminalId: "x",
+    terminalKind: "local",
+    shell: "bash",
+    hostId: null,
+    hostName: null,
+    hostAddr: null,
+    messages: [{ role: "user", text: "只有一条", at: 1, reasoning: null, round: 31 }],
+    steps: [],
+    status: "open",
+    roundOffset: 30,
+    trimNote: null,
+  };
+  assert.equal(trimSession(untouched), false);
+  assert.equal(untouched.roundOffset, 30, "没裁消息就不许动 roundOffset");
+});
+
+test("0.5.0：normalizeSession 对没有 roundOffset 的旧文件返回 0（摘要里也带）", async () => {
+  await withStore(async ({ store, dir }) => {
+    // 直接落一个 0.4.x 形状的文件：没有 roundOffset。
+    const id = "s-legacy-round";
+    const body = {
+      id,
+      title: "旧文件",
+      createdAt: 1,
+      updatedAt: 2,
+      terminalId: "t1",
+      terminalKind: "local",
+      shell: "bash",
+      hostId: null,
+      hostName: null,
+      hostAddr: null,
+      messages: [{ role: "user", text: "老的", at: 1, reasoning: null, round: 7 }],
+      steps: [],
+      status: "open",
+      trimNote: null,
+    };
+    await writeFile(path.join(dir, `${id}.json`), `${JSON.stringify(body, null, 2)}\n`, "utf8");
+
+    const session = await store.getSession(id);
+    assert.equal(session.roundOffset, 0, "旧文件读出来 roundOffset 必须是 0");
+    // 落盘往返也留着（单文件多一个数字）。
+    await store.setStatus(id, "stopped");
+    const raw = JSON.parse(await readFile(path.join(dir, `${id}.json`), "utf8"));
+    assert.equal(raw.roundOffset, 0);
+
+    // 摘要里也要能看见（前端列表要用）。
+    const list = await store.listSessions();
+    const summary = list.find((item) => item.id === id);
+    assert.equal(summary.roundOffset, 0);
+
+    // 写进去的值要保留（写盘 → 读盘往返）。
+    const raw2 = JSON.parse(await readFile(path.join(dir, `${id}.json`), "utf8"));
+    raw2.roundOffset = 12;
+    await writeFile(path.join(dir, `${id}.json`), `${JSON.stringify(raw2, null, 2)}\n`, "utf8");
+    const withOffset = await store.getSession(id);
+    assert.equal(withOffset.roundOffset, 12, "normalize 不许把已有的 roundOffset 丢掉");
+    await store.appendMessage(id, { role: "user", text: "下一轮", round: 19 });
+    const after = await store.getSession(id);
+    assert.equal(after.roundOffset, 12, "后续写盘（appendMessage）也不许把 roundOffset 丢掉");
+    assert.equal((await store.listSessions()).find((item) => item.id === id).roundOffset, 12);
+  });
+});

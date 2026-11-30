@@ -33,7 +33,7 @@ function quietLog() {
 
 test("GET /icon.svg：页面图标路由（R2）", async (t) => {
   const port = await freePort();
-  const handle = await startServer({ port, log: quietLog() });
+  const handle = await startServer({ port, log: quietLog(), skipReconcile: true });
   const base = `http://127.0.0.1:${port}`;
   const headers = { "x-magpie-term-token": handle.token };
   t.after(() => handle.close());
