@@ -312,6 +312,13 @@ export function createAgentRunner(opts = {}) {
   /** AI 会话 id -> 正在跑的任务（0.4.0 需求 7：断线重连靠它找回任务） */
   const byAiSession = new Map();
 
+  /**
+   * 终端 PTY 会话 id -> 正在跑的任务。
+   * 0.5.0：ws.mjs 的孤儿回收拿到的 id 是终端 PTY id（不是 AI 会话 id），
+   * 用 byAiSession 查永远 miss —— 于是断线 10 秒就回收 PTY，在跑的命令必挂。
+   */
+  const byTerminal = new Map();
+
   async function decide({ command, config: conf, cwd, model, history, shell, session, signal }) {
     return judgeFn({
       command,
@@ -368,9 +375,15 @@ export function createAgentRunner(opts = {}) {
     return { taskId: task.taskId, state: task.state() };
   }
 
-  /** 按 AI 会话 id 找正在跑的任务（ws.mjs 的孤儿回收要给在跑任务让路）。 */
+  /** 按 AI 会话 id 找正在跑的任务（0.4.0 需求 7：断线重连）。 */
   function taskForSession(sessionId) {
     const task = typeof sessionId === "string" ? byAiSession.get(sessionId) : null;
+    return task && !task.settled ? task : null;
+  }
+
+  /** 按终端 PTY 会话 id 找在跑的任务（ws.mjs 孤儿回收用）。 */
+  function taskForTerminal(terminalId) {
+    const task = typeof terminalId === "string" ? byTerminal.get(terminalId) : null;
     return task && !task.settled ? task : null;
   }
 
@@ -1158,6 +1171,10 @@ export function createAgentRunner(opts = {}) {
       get sessionId() {
         return aiSession;
       },
+      /** 这条任务在哪个终端 PTY 里执行（targetSessionId）。 */
+      get terminalId() {
+        return targetSessionId;
+      },
       /** 0.4.0 需求 7：换出口（重连后由新 socket 接管输出流）。 */
       setSender(fn) {
         if (typeof fn === "function") emitTo = fn;
@@ -1242,6 +1259,7 @@ export function createAgentRunner(opts = {}) {
       cleanupPending();
       if (socket && bySocket.get(socket) === task) bySocket.delete(socket);
       if (aiSession && byAiSession.get(aiSession) === task) byAiSession.delete(aiSession);
+      if (targetSessionId && byTerminal.get(targetSessionId) === task) byTerminal.delete(targetSessionId);
       const finalText = typeof text === "string" ? text : "";
       // 会话保持 open；被停止的标「已停止」（AC12）。
       // **落盘先完成再发 done**：done 是「这一轮已经落盘」的信号，前端收到它就能
@@ -1284,6 +1302,7 @@ export function createAgentRunner(opts = {}) {
       cleanupPending();
       if (socket && bySocket.get(socket) === task) bySocket.delete(socket);
       if (aiSession && byAiSession.get(aiSession) === task) byAiSession.delete(aiSession);
+      if (targetSessionId && byTerminal.get(targetSessionId) === task) byTerminal.delete(targetSessionId);
       releaseBusy();
       emit({ type: "agent.error", requestId, taskId, code, userText, round });
       // 任务结束必须发且只发一次 done 或 error（PROTOCOL 6.8 第 6 点）。
@@ -1300,6 +1319,7 @@ export function createAgentRunner(opts = {}) {
     }
 
     if (socket) bySocket.set(socket, task);
+    if (targetSessionId) byTerminal.set(targetSessionId, task);
 
     const system = buildAgentSystemPrompt(effectiveConfig);
 
@@ -1507,6 +1527,7 @@ export function createAgentRunner(opts = {}) {
     taskForSocket,
     attach,
     taskForSession,
+    taskForTerminal,
     // 仅供测试
     pendingCount: () => pending.size,
     decide,

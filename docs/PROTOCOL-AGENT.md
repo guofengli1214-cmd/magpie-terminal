@@ -579,6 +579,12 @@ export function resolveApproval({ approvalId, approved, scope }) {
 任务本身继续跑（终端命令照常执行、审批倒计时不重置）。重连后用 `agent.attach{aiSessionId}`
 接管：出口换成新 socket，并回一帧 `agent.state` 让前端恢复视图（见 §3.1 / §3.2）。
 
+**0.5.0：孤儿回收按终端 id 判任务。** 宽限到期时，服务端要用
+`agent.taskForTerminal(终端 PTY id)`（不是 `s-xxxxxxxx` 那个 AI 会话 id 索引，那个只服务
+`agent.attach`）看「这个终端里还有没有在跑的任务」：有就顺延一个宽限期、不 close PTY。
+旧实现拿 AI 会话 id 去查，两套 id 不相交、永远 miss，于是整页刷新 10 秒后在跑的命令必挂
+（`EXEC_UNSUPPORTED: pty sentinel probe failed`）。
+
 ---
 
 ## 6.5 会话归属（0.4.0 需求 8）
