@@ -20,6 +20,36 @@ async function readSource(rel) {
   return readFile(path.join(REPO, rel), "utf8");
 }
 
+/** 取函数体（按大括号配对算到函数真正结束）。 */
+function bodyOf(source, signature) {
+  const start = source.indexOf(signature);
+  assert.ok(start > 0, `找不到 ${signature}`);
+  let paren = source.indexOf("(", start);
+  let parens = 0;
+  let afterParams = -1;
+  for (let i = paren; i < source.length; i += 1) {
+    if (source[i] === "(") parens += 1;
+    else if (source[i] === ")") {
+      parens -= 1;
+      if (parens === 0) {
+        afterParams = i;
+        break;
+      }
+    }
+  }
+  assert.ok(afterParams > 0, `${signature} 的参数表没闭合？`);
+  const open = source.indexOf("{", afterParams);
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === "{") depth += 1;
+    else if (source[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  return source.slice(start);
+}
+
 /* ---------------------------- 设置页 ---------------------------- */
 
 test("R4：设置页有 data-block=\"downloads\" 且排在 gateway 之前", async () => {
@@ -102,7 +132,8 @@ test("R4：downloadFile 先调 api.fsSave，成功时提示完整 savedPath", as
 
 test("AC5：NO_DOWNLOAD_DIR 时回落原来的 `<a download>`（一字不改）", async () => {
   const source = await readSource("app/ui/file-panel.js");
-  assert.match(source, /if \(data\.code === "NO_DOWNLOAD_DIR"\) return null;/);
+  // 0.5.0 F2：NO_DOWNLOAD_DIR 分支仍在、仍 `return null`（→ 回落），只是先给一句人话提示。
+  assert.match(source, /if \(data\.code === "NO_DOWNLOAD_DIR"\) \{[\s\S]*?return null;\s*\n\s*\}/);
   assert.match(source, /if \(saved\) return saved;\s*\n\s*return legacyDownload\(entry, opts\);/);
   // 旧实现的关键三行必须还在（anchor + download 属性 + click）。
   assert.match(source, /anchor\.download = entry\.name;/);
@@ -117,17 +148,22 @@ test("R4：文件面板有「打开所在文件夹」入口（files-reveal）且
   assert.match(source, /"data-role": "files-saved-hint"/);
 });
 
-test("E3：没下载过文件时点「打开所在文件夹」不再静默（给 warn 提示）", async () => {
+test("E3/0.5.0：没下载过文件时点「打开所在文件夹」不再静默（改为打开下载目录）", async () => {
   const source = await readSource("app/ui/file-panel.js");
   const start = source.indexOf("async function revealSaved() {");
   assert.ok(start > 0, "revealSaved 必须在");
-  const body = source.slice(start, source.indexOf("\n  }", start));
+  const body = bodyOf(source, "async function revealSaved() {");
+  // 0.5.0 F2：旧文案「这次会话里还没下载过文件」被彻底删掉，
+  // 没有落点时改成调 revealDownloadDir() 打开下载目录本身。
+  assert.ok(
+    !body.includes("这次会话里还没下载过文件"),
+    "旧提示必须删（用户要的是能打开下载目录，不是被教育）",
+  );
   assert.match(
     body,
-    /if \(!targetPath\) \{[\s\S]*?onNotice\("这次会话里还没下载过文件，先把一个文件下载下来再点这里。", "warn"\);\s*\n\s*return;/,
-    "targetPath 为空时必须提示，不许静默 return",
-  );
-  // 服务端的失败原因（result.userText）必须原样展示。
+    /if \(!api \|\| typeof api\.revealDownloadDir !== "function"\) \{[\s\S]*?api\.revealDownloadDir\(\)/,
+    "没落点时要打开下载目录",
+  );  // 服务端的失败原因（result.userText）必须原样展示。
   assert.match(body, /result\.userText/);
   assert.match(body, /"warn"/);
 });
