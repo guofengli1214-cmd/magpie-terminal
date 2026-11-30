@@ -170,6 +170,39 @@ test("10. cleanCmdOutput：提示符残片只在后面跟回显/标记时才丢�
 });
 
 // ---------------------------------------------------------------------------
+// R3D：PTY 会漏 BEL（`\x07`）与其他 C0 控制符（cmd 的标题/响铃、conhost 的刷屏）。
+// 真 PTY 实测：`echo N1_THIRD` 的输出是 `"\x07\n\n\nN1_THIRD"` —— 内容对、但不是用户
+// 想看到的那三行空行加一个响铃。C0 必须在 `cleanCmdOutput()` 里删干净（提示符处理之前），
+// 而**中间的真空行必须保留**（那是真实输出的一部分）。
+// ---------------------------------------------------------------------------
+
+test("15. R3D：BEL（\\x07）等 C0 控制符全剥，头部空行也要削掉（逐字）", () => {
+  assert.equal(cleanCmdOutput("\u0007\n\n\nN1_THIRD", {}), "N1_THIRD");
+  assert.equal(cleanCmdOutput("\u0007\n\n\nN1_THIRD", {}).includes("\u0007"), false, "BEL 残留");
+});
+
+test("16. R3D：中间的空行必须保留（只削整段头尾）", () => {
+  assert.equal(cleanCmdOutput("A\n\nB"), "A\n\nB");
+  // 带空格 / 制表的「空白行」在中间也算真输出，不许丢。
+  assert.equal(cleanCmdOutput("A\n  \n\t\nB"), "A\n  \n\t\nB");
+});
+
+test("17. R3D：\\x00 \\x01 \\x7f 这类 C0 / DEL 全剥，正文不动", () => {
+  assert.equal(cleanCmdOutput("\u0000\u0001OUT\u007f"), "OUT");
+  const out = cleanCmdOutput("\u0002A\u0003B\u0004C\u0005D\u0006E\u0007F\u000bG\u000cH\u000eI\u001fJ");
+  assert.equal(out, "ABCDEFGHIJ", `C0 必须全剥：${JSON.stringify(out)}`);
+  // `\t` 与 `\n` 是唯一允许留下的控制符。
+  assert.equal(cleanCmdOutput("\tA\tB\nC"), "\tA\tB\nC");
+});
+
+test("18. R3D：尾部空行削掉、正文逐行不丢", () => {
+  assert.equal(cleanCmdOutput("DIR\nfile1\nfile2\n", {}), "DIR\nfile1\nfile2");
+  assert.equal(cleanCmdOutput("\n\nDIR\nfile1\nfile2\n\n\n", {}), "DIR\nfile1\nfile2");
+  // 头部空行同样削（多行命令回显删掉后会在开头留下空白）。
+  assert.equal(cleanCmdOutput("\n\n\nOUTPUT", {}), "OUTPUT");
+});
+
+// ---------------------------------------------------------------------------
 // R3B：cmd 输出尾部漏 conhost 标题残片（被切断的半截 OSC）。
 //
 // 漏网路径（主审人真 PTY 复现）：cmd 把提交的命令写进**窗口标题**
