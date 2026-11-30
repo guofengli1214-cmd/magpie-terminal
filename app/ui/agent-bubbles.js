@@ -245,6 +245,9 @@ export default function createAgentBubbles(options = {}) {
     "data-role": "agent-bubbles",
     className: "agent-bubbles",
     "data-visible": "false",
+    // 0.5.0 N6：列容器可被**脚本**聚焦（Alt+Escape 之类不需要），但**不进 Tab 序列**。
+    // 键盘入口是 Alt+B（见 onWindowKeyDown）：终端的 Tab 属于 shell 补全，绝不能抢。
+    tabindex: "-1",
   });
   mount.appendChild(root);
 
@@ -371,6 +374,29 @@ export default function createAgentBubbles(options = {}) {
       node.removeAttribute("data-pinned");
       node.setAttribute("aria-expanded", "false");
     }
+    // 0.5.0 N4：钉住态**同时**把整列撑到悬停态那么宽 —— 否则焦点一移开，列宽缩回
+    // 25%，三个按钮被压成 31×33、「剩下的都自动执行」被裁（真浏览器实测）。
+    syncPinnedState();
+  }
+
+  /**
+   * 整列宽度的开关（0.5.0 N4）：只要列里**任意**一条被钉住，根节点就带上
+   * `data-pinned="true"`（CSS 据此把 25% 换成 45%），一条都没有就删掉该属性。
+   *
+   * 为什么不用 CSS `:has(.agent-bubble[data-pinned="true"])`：本仓已有三处 `:has()`
+   * 没有 @supports 兜底（D8 已知限制），别再增加。根节点上的数据属性用 JS 同步最稳，
+   * 也顺便能挡住「气泡被丢弃 / 重建后钉住态留脏」这种情况。
+   */
+  function syncPinnedState() {
+    let anyPinned = false;
+    for (const row of rows.values()) {
+      if (row && row.node && isPinned(row.node)) {
+        anyPinned = true;
+        break;
+      }
+    }
+    if (anyPinned) root.dataset.pinned = "true";
+    else delete root.dataset.pinned;
   }
 
   /** 当前是否「固定展开」。 */
@@ -1047,6 +1073,71 @@ export default function createAgentBubbles(options = {}) {
     scheduleRecord();
   }
 
+  /** 列表里最新的一条（= 列根的最后一个子节点；rows 的顺序不一定是视觉顺序）。 */
+  function latestRow() {
+    const kids = root.children;
+    if (kids && kids.length > 0) {
+      const last = kids[kids.length - 1];
+      for (const row of rows.values()) {
+        if (row && row.node === last) return row;
+      }
+    }
+    let fallback = null;
+    for (const row of rows.values()) {
+      if (row && row.node) fallback = row;
+    }
+    return fallback;
+  }
+
+  /**
+   * 0.5.0 N6：Alt+B —— 唯一显式的键盘入口，把焦点送进气泡列。
+   *
+   * 为什么不是抢 Tab：xterm 自己吃掉 Tab 是**终端的正确行为**（shell 补全要用它），
+   * 走查实测（probe-d4-taborder）连按 12 次 Tab 都留在 xterm 里，只能 Shift+Tab 倒着
+   * 绕 12 步才摸到气泡列。所以这里给一条独立快捷键，而不是去改 Tab 的语义。
+   *
+   * 列不可见（抽屉开着 / 没有会话 / 没有气泡）时**不拦截**：这时 Alt+B 属于浏览器或
+   * 其它处理方，抢了就等于吞键。
+   */
+  function onWindowKeyDown(event) {
+    if (!event) return;
+    if (!event.altKey) return;
+    // AltGr（Windows 上同时带 ctrlKey）是**打字用的**组合键，不能当 Alt+B 抢走：
+    // 不然德语 / 波兰语等布局里打一个括号就把焦点跳进气泡列了。
+    if (event.ctrlKey || event.metaKey) return;
+    const key = typeof event.key === "string" ? event.key.toLowerCase() : "";
+    if (key !== "b" && event.code !== "KeyB") return;
+    if (root.dataset.visible === "false") return;
+    const row = latestRow();
+    if (!row) return;
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    if (typeof row.node.focus === "function") row.node.focus();
+  }
+
+  /**
+   * 0.5.0 N6：Escape —— 从气泡列回到终端。
+   *
+   * 只处理「焦点就在列里」的情形；stopPropagation 是为了别顺手把抽屉 / 放大层也关掉
+   * （那两个各自有 Esc 语义，用户按一下只想走一步）。
+   */
+  function onColumnKeyDown(event) {
+    if (!event || event.key !== "Escape") return;
+    const active = typeof document !== "undefined" && document ? document.activeElement : null;
+    if (typeof root.contains === "function" && !root.contains(active)) return;
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+    let terminal = null;
+    try {
+      if (document && typeof document.querySelector === "function") {
+        terminal =
+          document.querySelector(".xterm-helper-textarea") ||
+          document.querySelector('[data-role="terminal-host"]');
+      }
+    } catch {
+      terminal = null;
+    }
+    if (terminal && typeof terminal.focus === "function") terminal.focus();
+  }
+
   /**
    * 滚动：不重新量（40 条 × getBoundingClientRect 每帧都做会掉帧），
    * 而是把记下的视口坐标按 ΔscrollTop 平移 —— 滚动不重排列表，平移是精确的。
@@ -1077,8 +1168,13 @@ export default function createAgentBubbles(options = {}) {
   root.addEventListener("pointermove", onPointerMove);
   root.addEventListener("focusin", onFocusIn);
   root.addEventListener("scroll", onScroll, { passive: true });
+  // 0.5.0 N6：Escape 回终端（冒泡到列容器这一层）。
+  root.addEventListener("keydown", onColumnKeyDown);
   if (typeof window !== "undefined" && window && typeof window.addEventListener === "function") {
     window.addEventListener("resize", onResize);
+    // 0.5.0 N6：Alt+B 进气泡列。**capture** 阶段：xterm 对按键处理得很早，
+    // 冒泡阶段容易被动过手脚的输入框吃掉，捕获阶段先看到最稳。
+    window.addEventListener("keydown", onWindowKeyDown, true);
   }
 
   /* ---------------- 渲染 ---------------- */
@@ -1098,6 +1194,8 @@ export default function createAgentBubbles(options = {}) {
     root.dataset.visible = visible ? "true" : "false";
     if (!visible) {
       // 不可见**不清空 DOM**：CSS 已经 display:none，留着下次直接恢复（滚动位置也留着）。
+      // 0.5.0 N4：列宽开关也顺手对一次（不可见时列宽对用户没意义，但状态不能留脏）。
+      syncPinnedState();
       const count = rows.size;
       root.dataset.count = String(count);
       return { visible: false, count };
@@ -1135,6 +1233,10 @@ export default function createAgentBubbles(options = {}) {
 
     if (atBottom) root.scrollTop = root.scrollHeight;
 
+    // 0.5.0 N4：行增删之后对一次根节点的钉住开关 —— 被丢弃 / 重建的气泡不许把
+    // 「整列 45%」这件事留脏（列宽 45% 但没有钉住的气泡就是纯亏）。
+    syncPinnedState();
+
     // 0.5.0 D3：渲染之后几何变了，立刻重记一份（这就是下一次 hover 的「变化前」）。
     // 放在最后：atBottom 已经把 scrollTop 改到发生后的位置，两边对得上。
     recordGeometry();
@@ -1155,9 +1257,13 @@ export default function createAgentBubbles(options = {}) {
       root.removeEventListener("pointermove", onPointerMove);
       root.removeEventListener("focusin", onFocusIn);
       root.removeEventListener("scroll", onScroll);
+      root.removeEventListener("keydown", onColumnKeyDown);
       if (typeof window !== "undefined" && window && typeof window.removeEventListener === "function") {
         window.removeEventListener("resize", onResize);
+        window.removeEventListener("keydown", onWindowKeyDown, true);
       }
+      // 0.5.0 N4：销毁时把列宽开关也清掉（节点马上会被移除，但状态别留在闭包外）。
+      delete root.dataset.pinned;
       const cancel = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout;
       for (const frame of [anchorFrame, memoFrame]) {
         if (!frame) continue;
