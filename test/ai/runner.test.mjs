@@ -668,15 +668,65 @@ test("日志不含完整命令（只打长度 + 前 40 字符）", async () => {
   assert.equal(serialized.includes("secret".repeat(40)), false, "日志里不得出现完整命令");
 });
 
-test("并发：同一会话第二次 run 直接 BUSY_SESSION（不排队、不改终端尺寸）", async () => {
-  const { registry, runner } = makeRunner({ quietMs: 400, minWaitMs: 20, timeoutMs: 3000 });
+// ------------------------------------------- 0.5.0-R3D：同一会话的命令排队执行
+//
+// 背景（本卡要修的、主审人端到端实测的用户可见副作用）：R3C 用 BUSY_SESSION 拒绝并发进来的
+// 后两条命令，但 AI SDK 在**一个 step 里可以返回多个 tool call 并默认并发执行**（模型一步
+// 发三条 run_command 是正常行为）。被拒的那两条会被 agent 记成 `status:"failed"`、
+// `exitCode:null`、`output:""` —— 用户先看到两个「失败」步骤，再等模型重试。
+//
+// 所以正确方向是**排队**：同一条终端上按到达顺序一条一条执行，不并发写 PTY，也不丢任何一条。
+// 下面几条是队列语义的回归锁。
+
+/**
+ * 「按命令内容挑剧本」的监听器（用来造一慢一快、失败、静默等剧本）。
+ * plan：`{ command, chunks, exitCode, delayMs, silent }`；`silent: true` 就什么都不回（走超时）。
+ */
+function autoCommandTimed(registry, plans) {
+  const onWrite = ({ id, data }) => {
+    const marks = /__MT_S_([0-9a-f]+)__/.exec(data);
+    if (!marks) return;
+    const plan = plans.find((p) => data.includes(p.command));
+    if (!plan || plan.silent) return;
+    const nonce = marks[1];
+    const startMark = `__MT_S_${nonce}__`;
+    const endMark = `__MT_E_${nonce}__`;
+    setTimeout(() => {
+      registry.emitOutput(id, `\r\n${startMark}\r\n`);
+      for (const chunk of plan.chunks) registry.emitOutput(id, chunk);
+      registry.emitOutput(id, `\r\n${endMark}${plan.exitCode}\r\n`);
+    }, plan.delayMs === undefined ? 10 : plan.delayMs);
+  };
+  registry.on("write", onWrite);
+  return () => registry.off("write", onWrite);
+}
+
+test("并发：同一会话的命令排队执行，不并发写 PTY、不丢命令", async () => {
+  const { registry, runner } = makeRunner({ quietMs: 400, minWaitMs: 20, timeoutMs: 8000 });
   autoProbe(registry);
-  autoCommand(registry, "silent");
-  const first = runner.run({ sessionId: "s1", command: "long" });
-  await sleep(30);
-  const second = await runner.run({ sessionId: "s1", command: "other" });
-  assert.equal(second.code, "BUSY_SESSION");
-  await first;
+  autoCommandTimed(registry, [
+    { command: "first-slow", chunks: ["first-slow\r\n"], exitCode: 0, delayMs: 250 },
+    { command: "second-fast", chunks: ["second-fast\r\n"], exitCode: 0, delayMs: 10 },
+  ]);
+  // 第一条慢、第二条快 —— 两条都要拿到自己的输出，且顺序是先 1 后 2。
+  const first = runner.run({ sessionId: "s1", command: "first-slow" });
+  const second = runner.run({ sessionId: "s1", command: "second-fast" });
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  assert.equal(a.exitCode, 0);
+  assert.equal(b.exitCode, 0);
+  assert.equal(a.output.includes("second-fast"), false, "第一条不许混进第二条的输出");
+  assert.equal(b.output.includes("first-slow"), false, "第二条不许混进第一条的输出");
+  assert.equal(a.output.trim(), "first-slow");
+  assert.equal(b.output.trim(), "second-fast");
+  // 写进 PTY 的先后顺序也必须是「先 1 后 2」：第二条在第一条跑完之前一个字节都不许写。
+  const order = registry.writes.map((w) => w.data);
+  const i1 = order.findIndex((data) => data.includes("first-slow"));
+  const i2 = order.findIndex((data) => data.includes("second-fast"));
+  assert.ok(i1 >= 0 && i2 >= 0, "两条命令都必须真的写进 PTY");
+  assert.ok(i1 < i2, `第二条必须排在第一条之后写 PTY：i1=${i1} i2=${i2}`);
+  assert.equal(order.some((data) => data.includes("BUSY")), false, "不许再有 BUSY_SESSION 这类拒绝");
 });
 
 // ------------------------------------------- 0.5.0-R3C：占位必须早于 probe 的 await
@@ -684,29 +734,34 @@ test("并发：同一会话第二次 run 直接 BUSY_SESSION（不排队、不�
 // 两条 run() 同时进来时双方都能通过检查，各自 await probe，然后都 active.set + 都往
 // 同一个 PTY 写载荷 → 两条命令在同一 shell 里交错，splitBuffer 看到的是混在一起的字节流。
 // 真实触发路径：AI SDK 一个 step 里返回多个 tool call 时默认并发执行，模型只要一步给出
-// 两条 run_command 就会踩中。下面四条是回归锁。
+// 两条 run_command 就会踩中。下面四条是回归锁（0.5.0-R3D：拒绝改成排队，断言随之改）。
 
-test("0.5.0-R3C 并发：不 await sleep 直接连发两条，第二条必须 BUSY_SESSION", async () => {
-  // 改之前这里是竞态：两条都过忙检查、都 await probe、都写载荷，second.code === undefined。
+test("0.5.0-R3C 并发：不 await sleep 直接连发两条，两条都成功且第二条排在第一条之后", async () => {
   const { registry, runner } = makeRunner({ quietMs: 400, minWaitMs: 20, timeoutMs: 3000 });
   autoProbe(registry);
-  // 用带结束标记的剧本（silent 只会回声，最终是 EXEC_QUIET，退出码为 null）。
-  autoCommand(registry, { command: "long", chunks: ["long-output\r\n"], exitCode: 0 });
+  autoCommandTimed(registry, [
+    { command: "long", chunks: ["long-output\r\n"], exitCode: 0 },
+    { command: "other", chunks: ["other-output\r\n"], exitCode: 0 },
+  ]);
   const writesBefore = registry.writes.length;
   const first = runner.run({ sessionId: "s1", command: "long" });
-  const second = await runner.run({ sessionId: "s1", command: "other" });
-  assert.equal(second.ok, false);
-  assert.equal(second.code, "BUSY_SESSION");
-  // 第二条第 1 个微任务就被拒：注册表里只能看到第一条的探测 + 命令载荷，没有第二条的。
-  await flush();
-  const payloads = registry.writes.slice(writesBefore).map((w) => w.data);
-  assert.equal(payloads.some((data) => data.includes("other")), false, "第二条命令不得写进 PTY");
-  const firstResult = await first;
+  const second = runner.run({ sessionId: "s1", command: "other" });
+  const [firstResult, secondResult] = await Promise.all([first, second]);
   assert.equal(firstResult.ok, true);
   assert.equal(firstResult.exitCode, 0);
+  assert.equal(firstResult.output.trim(), "long-output");
+  assert.equal(secondResult.ok, true);
+  assert.equal(secondResult.exitCode, 0);
+  assert.equal(secondResult.output.trim(), "other-output");
+  // 两条都写了 PTY，且第二条排在第一条之后（排队，不是并发写）。
+  const payloads = registry.writes.slice(writesBefore).map((w) => w.data);
+  const iLong = payloads.findIndex((data) => data.includes("long"));
+  const iOther = payloads.findIndex((data) => data.includes("other"));
+  assert.ok(iLong >= 0 && iOther >= 0, "两条命令都必须真的写进 PTY");
+  assert.ok(iLong < iOther, `第二条必须排在第一条之后：iLong=${iLong} iOther=${iOther}`);
 });
 
-test("0.5.0-R3C 并发：占位在 probe 期间就生效（慢探测时第二条也拿 BUSY_SESSION）", async () => {
+test("0.5.0-R3C 并发：慢探测期间第二条排队等待（探测完成后才轮到它）", async () => {
   // registry 不回 probe 标记 → 第一支探测吃满 probeTimeoutMs（这里 400ms）。
   // 第一支是 bash（shellNameResolver 默认给空 → familyCandidates 以 bash 打头）。
   const registry = new FakeRegistry();
@@ -738,8 +793,9 @@ test("0.5.0-R3C 并发：占位在 probe 期间就生效（慢探测时第二条
     "探测期间第一条还没写命令载荷",
   );
 
+  // 第二条不许并发探测 / 并发写载荷：它必须排在第一条后面（队列按会话）。
   const second = await runner.run({ sessionId: "s1", command: "during-probe" });
-  assert.equal(second.code, "BUSY_SESSION");
+  assert.equal(second.code, "EXEC_UNSUPPORTED", "第二条要等第一条探测结束、能力缓存为 unsupported");
 
   // 第一条不能被自己的占位锁死：探测全失败后依次下结论（EXEC_UNSUPPORTED），且占位已释放。
   const firstResult = await first;
@@ -747,7 +803,100 @@ test("0.5.0-R3C 并发：占位在 probe 期间就生效（慢探测时第二条
   assert.equal(firstResult.code, "EXEC_UNSUPPORTED");
   const after = await runner.run({ sessionId: "s1", command: "after-probe" });
   assert.notEqual(after.code, "BUSY_SESSION", "探测结束后占位必须已释放");
+  // 探测只在第一条上花时间：第二条与第三条都不再重试三支（能力缓存命中）。
+  assert.equal(
+    registry.writes.filter((w) => w.data.includes("during-probe")).length,
+    0,
+    "能力不支持时第二条不写载荷",
+  );
 });
+
+test("0.5.0-R3D 并发：三条同时进来全部成功，各自输出干净", async () => {
+  const { registry, runner } = makeRunner({ quietMs: 400, minWaitMs: 20, timeoutMs: 8000 });
+  autoProbe(registry);
+  autoCommandTimed(registry, [
+    { command: "c1-slow", chunks: ["OUT_1\r\n"], exitCode: 0, delayMs: 180 },
+    { command: "c2-mid", chunks: ["OUT_2\r\n"], exitCode: 0, delayMs: 90 },
+    { command: "c3-fast", chunks: ["OUT_3\r\n"], exitCode: 0, delayMs: 5 },
+  ]);
+  const [r1, r2, r3] = await Promise.all([
+    runner.run({ sessionId: "s1", command: "c1-slow" }),
+    runner.run({ sessionId: "s1", command: "c2-mid" }),
+    runner.run({ sessionId: "s1", command: "c3-fast" }),
+  ]);
+  for (const [i, r] of [r1, r2, r3].entries()) {
+    assert.equal(r.ok, true, `第 ${i + 1} 条必须成功`);
+    assert.equal(r.exitCode, 0, `第 ${i + 1} 条退出码必须是 0`);
+    assert.equal(r.code, undefined, `第 ${i + 1} 条不许有失败 code`);
+  }
+  assert.equal(r1.output.trim(), "OUT_1");
+  assert.equal(r2.output.trim(), "OUT_2");
+  assert.equal(r3.output.trim(), "OUT_3");
+});
+
+test("0.5.0-R3D 并发：前一条超时（失败）不堵队，后面的照样跑成功", async () => {
+  const { registry, runner } = makeRunner({ quietMs: 60, minWaitMs: 20, timeoutMs: 3000 });
+  autoProbe(registry);
+  autoCommandTimed(registry, [
+    // 这条永不回结束标记 → 用显式短 timeoutMs 造一个 EXEC_TIMEOUT。
+    { command: "never-answers", chunks: [], exitCode: 0, silent: true },
+    { command: "after-fail", chunks: ["AFTER_FAIL\r\n"], exitCode: 0, delayMs: 10 },
+  ]);
+  const bad = runner.run({ sessionId: "s1", command: "never-answers", timeoutMs: 400 });
+  const good = runner.run({ sessionId: "s1", command: "after-fail" });
+  const [a, b] = await Promise.all([bad, good]);
+  assert.equal(a.code, "EXEC_TIMEOUT", "第一条必须以超时结束");
+  assert.equal(a.exitCode, null);
+  // 队列不许被失败堵死：`.then(fn, fn)` 的语义。
+  assert.equal(b.ok, true, "第二条必须照常执行");
+  assert.equal(b.exitCode, 0);
+  assert.equal(b.output.trim(), "AFTER_FAIL");
+});
+
+test("0.5.0-R3D 并发：不同会话互不排队（两条慢命令并行完成）", async () => {
+  const { registry, runner } = makeRunner({ quietMs: 400, minWaitMs: 20, timeoutMs: 8000 });
+  registry.add("s2");
+  autoProbe(registry);
+  autoCommandTimed(registry, [
+    { command: "slow-a", chunks: ["SLOW_A\r\n"], exitCode: 0, delayMs: 400 },
+    { command: "slow-b", chunks: ["SLOW_B\r\n"], exitCode: 0, delayMs: 400 },
+  ]);
+  const startedAt = Date.now();
+  const [a, b] = await Promise.all([
+    runner.run({ sessionId: "s1", command: "slow-a" }),
+    runner.run({ sessionId: "s2", command: "slow-b" }),
+  ]);
+  const elapsed = Date.now() - startedAt;
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  assert.equal(a.output.trim(), "SLOW_A");
+  assert.equal(b.output.trim(), "SLOW_B");
+  // 串行的话至少要 800ms；按会话排队 → 两条并行，必须明显短于两条之和。
+  assert.ok(elapsed < 700, `不同会话不该排队，实际 ${elapsed}ms（串行 ≥800ms）`);
+});
+
+test("0.5.0-R3D 并发：sessionId 为空仍然快失败（不排队）", async () => {
+  const { registry, runner } = makeRunner({ quietMs: 400, minWaitMs: 20, timeoutMs: 8000 });
+  autoProbe(registry);
+  autoCommandTimed(registry, [
+    { command: "blocking", chunks: ["BLOCKING\r\n"], exitCode: 0, delayMs: 500 },
+  ]);
+  const running = runner.run({ sessionId: "s1", command: "blocking" });
+  const startedAt = Date.now();
+  const empty = await runner.run({ sessionId: "", command: "x" });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(empty.ok, false);
+  assert.equal(empty.code, "SESSION_GONE");
+  assert.ok(elapsed < 200, `空 sessionId 必须快失败，实际 ${elapsed}ms`);
+  const emptyCmd = await runner.run({ sessionId: "s1", command: "   " });
+  assert.equal(emptyCmd.code, "EMPTY_COMMAND");
+  const done = await running;
+  assert.equal(done.ok, true);
+  assert.equal(done.output.trim(), "BLOCKING");
+});
+
+// ------------------------------------------- 0.5.0-R3D：解决 R3C 遗留的三个旧断言
+// 详见 .dispatch/0.5.0/r3/REPORT-r3d.md「被推翻的旧断言清单」。
 
 test("0.5.0-R3C 探测失败：占位要释放，随后的 run 不得 BUSY_SESSION", async () => {
   const { registry, runner } = makeRunner({ quietMs: 120, minWaitMs: 20, timeoutMs: 3000, probeTimeoutMs: 60 });

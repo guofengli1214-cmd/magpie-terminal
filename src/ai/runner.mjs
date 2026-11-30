@@ -517,6 +517,12 @@ export function cleanCmdOutput(text, opts = {}) {
   // cmd 的 PTY 输出是 CRLF；统一成 LF 后再逐行处理。
   const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
+  // 0.5.0-R3D：PTY 会漏 BEL（`\x07`）这类 C0 控制符（cmd 的标题/响铃、conhost 的刷屏）。
+  // 只保留 `\n` 与 `\t`，其余 C0（`\x00`-`\x08`、`\x0b`、`\x0c`、`\x0e`-`\x1f`、`\x7f`）全删 ——
+  // 真实命令输出不需要它们，留着会让输出变成 `"\x07\n\n\nN1_THIRD"`。
+  // 必须在提示符处理**之前**做：否则 `\x07` 会把行首断言、回显逐字比较全部带偏。
+  const deControlled = normalized.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+
   // 2. 提示符（`user@host C:\path>`）。
   //    **必须两种位置都处理**，因为 cmd 每次重绘提示符前会发 CSI 光标定位
   //    （`ESC [9;1H`）；`stripTerminalNoise()` 把 CSI 剥掉后提示符就**粘在上一行尾巴上**
@@ -530,7 +536,7 @@ export function cleanCmdOutput(text, opts = {}) {
   const PROMPT_SRC = String.raw`[A-Za-z0-9_.\-]+@[A-Za-z0-9_.\-]+\s+[A-Za-z]:\\[^\n>]*>`;
   const inlinePrompt = new RegExp(PROMPT_SRC + " ?", "g");
   const lineStartPrompt = new RegExp(`^[ \t]*${PROMPT_SRC} ?`, "g");
-  const dePrompted = normalized.replace(inlinePrompt, "\n").replace(lineStartPrompt, "");
+  const dePrompted = deControlled.replace(inlinePrompt, "\n").replace(lineStartPrompt, "");
 
   // 1. 回显行：逐字（去空白）全等比较。
   const isEchoLine = (line) => {
@@ -560,8 +566,13 @@ export function cleanCmdOutput(text, opts = {}) {
     // 其余空白一律不动（行尾 CR 已在归一化里处理过）。
     kept.push(rawLine);
   }
-  // 只削掉整体头尾的空行（标记行删掉后会在两端留下空白），中间的一行不动。
-  return kept.join("\n").replace(/^\n+/, "").replace(/\n+$/, "");
+  // 只削掉整体头尾的空行（标记行删掉后会在两端留下空白，C0 剥掉后也会留下纯空行），
+  // 中间的一行不动（`dir` 的分段空行是真实输出的一部分）。
+  // 与旧实现的差别（0.5.0-R3D）：旧实现只削纯 `\n`，行里带空格/制表的「空白行」也会留在头尾。
+  return kept
+    .join("\n")
+    .replace(/^(?:[ \t]*\n)+/, "")
+    .replace(/(?:\n[ \t]*)+$/, "");
 }
 
 /**
@@ -801,8 +812,23 @@ export function createCommandRunner(opts = {}) {
    */
   const families = new Map();
 
-  /** sessionId -> 正在执行的那条命令的上下文（同一会话不并发跑两条） */
+  /** sessionId -> 正在执行的那条命令的上下文（排障用：命令、开始时刻、是否 reserved） */
   const active = new Map();
+
+  /** sessionId -> Promise：同一条终端的命令排队执行，一条跑完才跑下一条。 */
+  const lanes = new Map();
+
+  /** 把 fn 排到该会话的队尾；返回 fn 的结果。队尾清空时删掉这个 lane。 */
+  function enqueue(sessionId, fn) {
+    const prev = lanes.get(sessionId) || Promise.resolve();
+    // 用 .then(fn, fn)：前一条失败也不许把后面的整条队堵死。
+    const next = prev.then(fn, fn);
+    // lane 里存的是「不带结果的尾巴」，避免 Unhandled rejection 且不让结果被串下去。
+    const tail = next.then(() => {}, () => {});
+    lanes.set(sessionId, tail);
+    tail.finally(() => { if (lanes.get(sessionId) === tail) lanes.delete(sessionId); });
+    return next;
+  }
 
   function setSessionResolver(fn) {
     sessionResolver = typeof fn === "function" ? fn : () => null;
@@ -960,39 +986,41 @@ export function createCommandRunner(opts = {}) {
   }
 
   /**
-   * 执行一条命令。
+   * 执行一条命令（对外入口）：参数校验后按会话**排队**，轮到自己才真正执行。
+   *
+   * 队列语义（0.5.0-R3D）：**同一条终端上，命令按到达顺序一条一条执行；不会并发写 PTY；
+   * 也不会丢弃任何一条。**
+   *
+   * 为什么必须排队、而不是像 R3C 那样直接回 BUSY_SESSION 拒绝：AI SDK 在**一个 step 里
+   * 可以返回多个 tool call 并默认并发执行**（`tools: { run_command, edit_file }` 两处接线在
+   * src/ai/agent.mjs），模型一步发三条命令是完全正常的行为。拒绝会让后两条被 agent 记成
+   * `status:"failed"` / `exitCode:null` / `output:""`，用户看到两个「失败」步骤再等模型重试 ——
+   * 违反「AI 全部执行完，中间不要断」。排队则一条不丢、也不会并发写同一个 PTY 串台。
    *
    * @param {{sessionId: string, command: string, quietMs?: number, timeoutMs?: number,
    *          minWaitMs?: number}} input
    * @returns {Promise<{ok: boolean, exitCode: number|null, output: string,
    *          truncated: boolean, userText?: string, code?: string}>}
    */
-  async function run({ sessionId, command, quietMs, timeoutMs, minWaitMs } = {}) {
-    if (typeof sessionId !== "string" || sessionId.length === 0) {
+  async function run(input = {}) {
+    // 参数校验留在外层：不合法就快失败，不必排到队尾。
+    if (typeof input.sessionId !== "string" || input.sessionId.length === 0) {
       return { ok: false, code: "SESSION_GONE", exitCode: null, output: "", truncated: false, userText: "会话已经结束。" };
     }
-    if (typeof command !== "string" || command.trim().length === 0) {
+    if (typeof input.command !== "string" || input.command.trim().length === 0) {
       return { ok: false, code: "EMPTY_COMMAND", exitCode: null, output: "", truncated: false, userText: "没有要执行的命令。" };
     }
-    if (active.has(sessionId)) {
-      return {
-        ok: false,
-        code: "BUSY_SESSION",
-        exitCode: null,
-        output: "",
-        truncated: false,
-        userText: "这个终端里还有一条命令没跑完，等它结束。",
-      };
-    }
-    // 0.5.0-R3C：先占位再 await。忙检查与 active.set 之间只要隔一个 await，
-    // 两条并发 run() 就会都通过检查、都往同一个 PTY 写载荷，输出互相串台。
-    // 占位必须早于 probe()；下面每个提前返回的分支都要显式释放。
-    //
-    // 为什么真的会并发：AI SDK 在**一个 step 里可以返回多个 tool call 并默认并发执行**
-    //（`tools: { run_command, edit_file }` 两处接线在 src/ai/agent.mjs），模型只要一步
-    // 给出两条 `run_command` 就会同时进到这里 —— 不是只有探针才碰得到的边角。
-    //
-    // 这里的 startedAt 只是「排队 / 探测开始」的时刻，仅用于排障；
+    return await enqueue(input.sessionId, () => runNow(input));
+  }
+
+  /**
+   * 真正执行一条命令（内部实现，只由 `run()` 在排到队首时调用）。
+   *
+   * 能走到这里就说明这条会话的上一条命令已经跑完（`enqueue` 保证），所以这里**不再需要**
+   * 「忙了就直接拒绝」的检查：同一会话同一时刻只有一条命令在写 PTY。
+   */
+  async function runNow({ sessionId, command, quietMs, timeoutMs, minWaitMs } = {}) {
+    // 这里的 startedAt 只是「探测开始」的时刻，仅用于排障 / active Map；
     // durationMs 用下面真正写载荷时那个局部 startedAt，两者不许混成一个变量。
     active.set(sessionId, { command, startedAt: Date.now(), reserved: true });
 
@@ -1013,12 +1041,12 @@ export function createCommandRunner(opts = {}) {
     try {
       supported = await probe(sessionId);
     } catch (err) {
-      // 探测自己抛错也是一条退出路径：不释放占位会让这个会话永久卡在 BUSY_SESSION。
+      // 探测自己抛错也是一条退出路径：不释放会把这个会话的活跃记录留脏。
       active.delete(sessionId);
       throw err;
     }
     if (!supported) {
-      // 探测失败也必须释放占位，否则这个会话会永久卡在 BUSY_SESSION。
+      // 探测失败也必须释放，否则这个会话的活跃记录留脏。
       active.delete(sessionId);
       return {
         ok: false,
@@ -1226,7 +1254,7 @@ export function createCommandRunner(opts = {}) {
         }
       };
 
-      // 占位已经在忙检查之后、probe() 之前就 set 过了（0.5.0-R3C）；
+      // 活跃记录已经在 runNow() 开头 set 过（0.5.0-R3C）；
       // 这里只挂监听，不再重复占位。释放由 cleanup() 里的 active.delete 负责。
       const detach = attach(sessionId, onOutput);
 
@@ -1246,11 +1274,17 @@ export function createCommandRunner(opts = {}) {
     });
   }
 
-  /** 会话关闭时清缓存（PROTOCOL §6.7）。家族缓存必须一起清（会话结束别留脏缓存）。 */
+  /**
+   * 会话关闭时清缓存（PROTOCOL §6.7）。家族缓存必须一起清（会话结束别留脏缓存）。
+   *
+   * 队列尾巴一起删，但**不试图取消正在跑的那条**：它自己会跑到结束标记 / 总超时。
+   * 删尾巴仅仅是别再让新命令排进一个已经死掉的会话；会话真回来了会重新建 lane。
+   */
   function dispose(sessionId) {
     capabilities.delete(sessionId);
     families.delete(sessionId);
     active.delete(sessionId);
+    lanes.delete(sessionId);
   }
 
   /** 仅供测试：清空全部缓存。 */
@@ -1258,6 +1292,7 @@ export function createCommandRunner(opts = {}) {
     capabilities.clear();
     families.clear();
     active.clear();
+    lanes.clear();
   }
 
   return { setSessionResolver, setShellNameResolver, run, probe, dispose, reset };
