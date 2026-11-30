@@ -96,13 +96,15 @@ function autoCmdProbe(registry, { echoBack = false } = {}) {
   return () => registry.off("write", onWrite);
 }
 
-/** 起一个「只按 cmd 语法应答命令」的假终端：`echo <startMark>` / `echo <endMark>%ERRORLEVEL%`。 */
+/** 起一个「只按 cmd 语法应答命令」的假终端：`echo <startMark>` / `call echo <endMark>[%ERRORLEVEL%]`。 */
 function autoCmdCommand(registry, { chunks = ["FILE.TXT\r\n"], errorLevel = 0 } = {}) {
   const onWrite = ({ id, data }) => {
     const text = String(data);
     const startMark = /echo (__MT_S_[0-9a-f]+__)\r/.exec(text);
     if (!startMark) return;
-    const endMark = /echo (__MT_E_[0-9a-f]+__)%ERRORLEVEL%/.exec(text);
+    // 载荷的末行是 `call echo <endMark>[%ERRORLEVEL%]`（PTY 回显里是字面量 %ERRORLEVEL%），
+    // 中括号是「回显 / 真结果」的分界，不再是无括号的旧形状。
+    const endMark = /call echo (__MT_E_[0-9a-f]+__)\[%ERRORLEVEL%\]/.exec(text);
     setTimeout(() => {
       registry.emitOutput(id, `C:\\Users\\u>${text}`);
       registry.emitOutput(id, `\r\n${startMark[1]}\r\n`);

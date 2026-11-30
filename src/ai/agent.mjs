@@ -840,7 +840,15 @@ export function createAgentRunner(opts = {}) {
         }
 
         const output = clampOutput(runResult.output);
-        const status = runResult.exitCode === 0 ? "done" : "failed";
+        // 0.5.0 D2 连带：三态判定。
+        //   exitCode === 0     → done（明确成功）
+        //   exitCode === null  → done（命令确实跑完了，只是拿不到码；「不知道」不等于失败）
+        //   明确的非 0 数字   → failed
+        // 为什么不能写成 `=== 0 ? done : failed`：cmd 分支在极端情形下会拿到 null
+        // （例如回显干扰导致结束标记后的数字读不出），命令本身已经跑完，记成 failed 会让
+        // 模型以为命令失败并换写法重试，用户看到的是「同一件事被反复跑」。
+        const status =
+          runResult.exitCode === 0 || runResult.exitCode === null ? "done" : "failed";
         // 0.4.0 b10fix：落盘与实时帧用同一份数字，别一处取 runResult 一处不取。
         const exitCodeValue = runResult.exitCode === undefined ? null : runResult.exitCode;
         const durationValue = Number.isFinite(runResult.durationMs) ? runResult.durationMs : null;

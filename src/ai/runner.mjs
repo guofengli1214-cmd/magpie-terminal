@@ -85,6 +85,35 @@ export const DEFAULT_PROBE_BUDGET_MS = 12000;
 export const USER_TEXT_QUIET =
   "命令没有按预期结束，可能进入了交互模式（比如等待输入）。";
 export const USER_TEXT_TIMEOUT = "命令超过 10 分钟还没结束，已放弃等待。";
+
+/**
+ * 把「本次实际生效的超时毫秒数」变成给用户看的一句话（0.5.0 D7）。
+ *
+ * 为什么需要：文案原来写死「10 分钟」，但 AI 可以传 `timeoutMs: 3000`，
+ * 那时 3 秒就放弃了，却告诉用户「超过 10 分钟」——用户会以为终端卡住。
+ *
+ * 取整规则（秒数至少为 1，不能出现「0 秒」）：
+ *   - < 60 秒 → 只说秒（`1 秒` / `3 秒`）；
+ *   - ≥ 60 秒且整分 → 只说分钟（`10 分钟`）；
+ *   - 否则分钟 + 秒（`1 分 30 秒`）。
+ *
+ * `timeoutTextFor(DEFAULT_TIMEOUT_MS)` 与 `USER_TEXT_TIMEOUT` 逐字相同
+ * （见 `test/ai/runner.test.mjs:171` 的断言，那条不许红）。
+ *
+ * @param {number} limitMs
+ * @returns {string}
+ */
+export function timeoutTextFor(limitMs) {
+  const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : DEFAULT_TIMEOUT_MS;
+  // 至少 1 秒：`timeoutMs: 150` 若按 Math.round(150/1000) 会得到「命令超过 0 秒还没结束」，
+  // 那是对用户无意义的文案（0 秒听起来像没等过）。
+  const totalSeconds = Math.max(1, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `命令超过 ${totalSeconds} 秒还没结束，已放弃等待。`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (seconds === 0) return `命令超过 ${minutes} 分钟还没结束，已放弃等待。`;
+  return `命令超过 ${minutes} 分 ${seconds} 秒还没结束，已放弃等待。`;
+}
 export const USER_TEXT_UNSUPPORTED =
   "这个终端不支持自动执行（可能是 Windows 的 cmd.exe），我把命令列给你，你复制到终端里运行。";
 
@@ -201,16 +230,116 @@ export function buildPowerShellPayload(command, startMark, endMark) {
 }
 
 /**
+ * 按顶层 `&` 切段（cmd 的命令分隔符）。
+ *
+ * 三种 `&` **不是**分隔符，必须原样保留：
+ *   1. `&&`（条件执行）——前一个或后一个字符是 `&`；
+ *   2. 双引号内的 `&`（`echo "a & b"` 是**一个**参数）；
+ *   3. 重定向 `>&` / `2>&1` —— 前一个字符是 `>`，`&` 属于重定向语法。
+ *
+ * 为什么要切：`fixCmdLine()` 只能按**段**判断「这一段会不会读 stdin」，
+ * 整行判断会让 `timeout /t 5 & echo A` 里的 `echo A` 被一起改写。
+ *
+ * @param {string} line
+ * @returns {string[]} 段（保留原样的空白，交给调用方 trim/拼回）
+ */
+function splitCmdSegments(line) {
+  const segments = [];
+  let current = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    if (!inQuotes && ch === "&") {
+      const prev = line[i - 1];
+      const next = line[i + 1];
+      if (next === "&" || prev === "&" || prev === ">") {
+        current += ch;
+        continue;
+      }
+      segments.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  segments.push(current);
+  return segments;
+}
+
+/** `timeout /t N …`（cmd 的等待命令，会读控制台输入）。 */
+const CMD_TIMEOUT_RE = /^\s*timeout\s+\/t\s+(\d+)\b([^&|]*)$/i;
+
+/** 会读 stdin 的 cmd 段（这些段后面要追加 `<nul`，否则它们会吃掉后续行）。 */
+const CMD_STDIN_READERS = [/^\s*pause\b/i, /^\s*set\s+\/p\s/i, /^\s*choice\b/i];
+
+/** 已经有 stdin 重定向（`< file`）的段：用户自己决定了输入，不要动。 */
+const CMD_HAS_STDIN_REDIR = /<\s*(?!&)/;
+
+/**
+ * 把一行 cmd 命令里「会读 stdin 的段」改写成不会读 stdin 的等价形式。
+ *
+ * 为什么必须做（0.5.0 D1，真 PTY 实测）：交互式 cmd 是**逐行读输入缓冲**的。
+ * `pause` / `set /p` / `choice` / `timeout` 一旦读到我们的下一行（结束标记那行），
+ * 就会把它当**答案吃掉**——结束标记永远打不出来，命令撞总超时被判失败。
+ * 实测原始输出里能直接看到 `your input:echo __MT_E_xxxx__%ERRORLEVEL%`。
+ *
+ * 三条改写规则：
+ *   1. `timeout /t N …` → `ping -n N+1 127.0.0.1 >nul`。
+ *      为什么不用 `<nul`：给 `timeout` 加 `<nul` 它会**立刻报错退出**（exit 1，不等待），
+ *      语义就错了；`ping` 静默等 N 秒、不读 stdin、退出码干净。
+ *   2. `pause` / `set /p` / `choice` → 追加 `<nul`（从 NUL 设备读 → 立刻得到 EOF）。
+ *   3. 段里已经有 `<`（用户自己重定向了 stdin）→ 原样不动。
+ *
+ * 只有真的改了某一段时才重新拼行；一段都不用改时**逐字返回原行**
+ * （不改写就不该动用户的空格/引号）。
+ *
+ * @param {string} line 一行 cmd 命令（不含行尾换行）
+ * @returns {string}
+ */
+export function fixCmdLine(line) {
+  const source = String(line);
+  const segments = splitCmdSegments(source);
+  let changed = false;
+  const fixed = segments.map((seg) => {
+    const raw = seg.trim();
+    if (raw === "") return seg;
+    const tm = CMD_TIMEOUT_RE.exec(raw);
+    if (tm) {
+      // timeout /t N 读 stdin 的坑：改成等价的 ping 等待（不读 stdin，时长一致）。
+      changed = true;
+      return `ping -n ${Number(tm[1]) + 1} 127.0.0.1 >nul`;
+    }
+    if (CMD_HAS_STDIN_REDIR.test(raw)) return seg; // 用户自己重定向了 stdin，不动
+    if (CMD_STDIN_READERS.some((re) => re.test(raw))) {
+      changed = true;
+      return `${seg} <nul`;
+    }
+    return seg;
+  });
+  return changed ? fixed.join(" & ") : source;
+}
+
+/**
  * cmd.exe 分支的包装串（0.5.0，SSH 到 Windows 的 `cmd.exe`）。
  *
  * 交互式 cmd 是**逐行读、逐行执行**（没有 `( … )` 子 shell 分组，也没有 `printf` /
- * `$?`），所以三行原样按行发，和用户手打完全一样：
+ * `$?`），所以按行发，和用户手打完全一样：
  *   1. `echo <startMark>` 打起点标记；
- *   2. 命令本体（多行命令按行提交，块语句靠 cmd 自己的续行闭合）；
- *   3. `echo <endMark>%ERRORLEVEL%` —— `%ERRORLEVEL%` 在**这一行被解析时**才展开，
- *      那时上一条命令已经跑完，拿到的是真实退出码。
+ *   2. 命令本体（多行命令**逐行**提交，每行先过 `fixCmdLine()`）——
+ *      读 stdin 的命令在这里被改写成不读 stdin 的形式，否则它会吃掉下一行；
+ *   3. `call echo <endMark>[%ERRORLEVEL%]` —— 结束标记与退出码。
  *
- * 行尾一律用 **CR**（与 PowerShell 分支同理：cmd 控制台按 CR 提交一行）。
+ * 第 3 行三个细节都不能改（全是真 PTY 实测结论，PROTOCOL §4.1-cmd）：
+ *   - **必须 `call echo`**：`call` 让 `%ERRORLEVEL%` 做**二次展开**，拿到上一条命令
+ *     刚写入的**新鲜**退出码。普通 `echo` 拿到的是整批行被解析时的旧值
+ *     （实测 `cmd /c exit 3` 之后 `echo` 报 0、`call echo` 报 3）。
+ *   - **标记后面必须是 `[数字]`**：PTY 会把这行回显出来（回显里是字面量
+ *     `%ERRORLEVEL%`），加中括号才能把「回显」和「真结果」分开（§4.2）。
+ *   - 行尾一律用 **CR**（cmd 控制台按 CR 提交一行）。
+ *
+ * 为什么不能用 `setlocal enabledelayedexpansion` + `!VAR!`：本机交互式 cmd 忽略
+ * `setlocal` 的开关参数（连作用域都不建立），`!VAR!` 永远原样输出（R1 实测证伪）。
  *
  * @param {string} command
  * @param {string} startMark
@@ -218,8 +347,16 @@ export function buildPowerShellPayload(command, startMark, endMark) {
  * @returns {string}
  */
 export function buildCmdPayload(command, startMark, endMark) {
-  const body = String(command).replace(/\r\n/g, "\n").replace(/\n/g, "\r");
-  return [`echo ${startMark}`, body, `echo ${endMark}%ERRORLEVEL%`].join("\r") + "\r";
+  const body = String(command)
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map(fixCmdLine)
+    .join("\r");
+  return [
+    `echo ${startMark}`,
+    body,
+    `call echo ${endMark}[%ERRORLEVEL%]`,
+  ].join("\r") + "\r";
 }
 
 /** 退出码判定行的特征（`-not $?` 只在 `$__mtBad = …` 那一行出现）。 */
@@ -406,7 +543,10 @@ export function splitBuffer(buffer, startMark, endMark) {
   // endMark 也必须取**最后一次**（与 startMark 的 lastIndexOf 同思路）。
   // 命令输出里可能本身就含本命令的 endMark + 数字（`set -x`、`bash -x`、`history`、
   // `cat` 了自己的脚本），取第一个会把输出截空、还会拿到伪造的 exitCode。
-  const endRe = new RegExp(`${escapeRegExp(endMark)}(\\d+)`, "g");
+  //
+  // 两套格式都要认（0.5.0）：bash / PowerShell 分支是 `<endMark><数字>`，
+  // cmd 分支是 `<endMark>[<数字>]`（中括号用来区分 PTY 回显里的字面量 `%ERRORLEVEL%`）。
+  const endRe = new RegExp(`${escapeRegExp(endMark)}(?:\\[(\\d+)\\]|(\\d+))`, "g");
   let match = null;
   for (let found = endRe.exec(afterStart); found !== null; found = endRe.exec(afterStart)) {
     match = found;
@@ -415,7 +555,7 @@ export function splitBuffer(buffer, startMark, endMark) {
     return { found: true, finished: false, exitCode: null, output: afterStart.trim() };
   }
   const output = afterStart.slice(0, match.index).trim();
-  const exitCode = Number.parseInt(match[1], 10);
+  const exitCode = Number.parseInt(match[1] ?? match[2], 10);
   return {
     found: true,
     finished: true,
@@ -893,7 +1033,7 @@ export function createCommandRunner(opts = {}) {
       totalTimer = setTimeout(() => {
         if (finished) return;
         const split = splitBuffer(buffer, startMark, endMark);
-        settle(split.output, null, { userText: USER_TEXT_TIMEOUT, code: "EXEC_TIMEOUT" });
+        settle(split.output, null, { userText: timeoutTextFor(limit), code: "EXEC_TIMEOUT" });
       }, limit);
       if (totalTimer && typeof totalTimer.unref === "function") totalTimer.unref();
 

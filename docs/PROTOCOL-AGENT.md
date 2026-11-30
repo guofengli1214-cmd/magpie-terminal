@@ -256,8 +256,16 @@ export function buildPowerShellPayload(command, startMark, endMark) {
 
 ```js
 export function buildCmdPayload(command, startMark, endMark) {
-  const body = String(command).replace(/\r\n/g, "\n").replace(/\n/g, "\r");
-  return [`echo ${startMark}`, body, `echo ${endMark}%ERRORLEVEL%`].join("\r") + "\r";
+  const body = String(command)
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map(fixCmdLine)          // 逐行预处理，见 §4.4.2
+    .join("\r");
+  return [
+    `echo ${startMark}`,
+    body,
+    `call echo ${endMark}[%ERRORLEVEL%]`,
+  ].join("\r") + "\r";
 }
 ```
 
@@ -266,11 +274,13 @@ export function buildCmdPayload(command, startMark, endMark) {
 | 点 | 说明 |
 |---|---|
 | 没有 `printf` / `$?` | cmd 只有内建 `echo`；退出码用 `%ERRORLEVEL%` |
-| 逐行提交 | 交互式 cmd 是逐行读、逐行执行，多行命令**原样按行发**（和用户手打一样）；不要用 `( … )` 包（cmd 里含义不同） |
-| `%ERRORLEVEL%` 的位置 | 它在**最后一行被解析时**才展开，那时上一条命令已跑完 → 拿到的是真实退出码 |
+| 逐行提交 | 交互式 cmd 是逐行读、逐行执行，多行命令**逐行**发（每行先过 `fixCmdLine()`，见 §4.4.2）；不要用 `( … )` 包（cmd 里含义不同） |
+| **必须 `call echo`** | `call` 让 `%ERRORLEVEL%` 做**二次展开**，拿到上一条命令刚写入的**新鲜**退出码；普通 `echo` 拿到的是整批行被解析时的旧值（实测 `cmd /c exit 3` 之后 `echo` 报 0、`call echo` 报 3） |
+| **标记后面跟 `[数字]`** | 格式是 `<endMark>[N]`。PTY 会把这一行回显出来（回显里是字面量 `%ERRORLEVEL%`），加中括号才能把「回显」和「真结果」分开（§4.2） |
 | 不加 `2>&1` | cmd 的重定向语义与 bash 不同，保持与用户手打一致 |
 
-结束标记格式与 bash / PowerShell 分支一致（`<endMark><数字>`），所以 §4.2 的 `splitBuffer()` 不用改。
+结束标记格式与 bash / PowerShell 分支**不同**（cmd 是 `<endMark>[N]`，那两个是 `<endMark>N`），
+§4.2 的 `splitBuffer()` 两种都认。
 输出**不做** PowerShell 那套清洗（`stripTerminalNoise` / `cleanPowerShellOutput`），走与 bash 相同的处理。
 
 ### 4.2 切分（**这里有个必须处理的坑**）
@@ -280,7 +290,9 @@ export function buildCmdPayload(command, startMark, endMark) {
 1. 累积该 sessionId 的 `pty.output` 文本到 buffer
 2. `stripped = stripAnsi(buffer)`
 3. 找 **最后一次** 出现的 `startMark`（`lastIndexOf`），从它之后开始算
-4. 在该区间里找 `endMark` + 紧跟的数字 → `exitCode`
+4. 在该区间里找 `endMark` + 紧跟的数字 → `exitCode`。
+   **两套格式都要认**：bash / PowerShell 分支是 `<endMark><数字>`，cmd 分支是 `<endMark>[<数字>]`
+   （见 §4.4.2）。两种都取**最后一次**匹配。
 5. 输出 = 两次标记之间的文本，去掉首尾空白
 
 `stripAnsi` 用正则 `/[\u001B\u009B][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]*)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g`。
@@ -289,8 +301,10 @@ export function buildCmdPayload(command, startMark, endMark) {
 
 满足任一即结束：
 
-- 收到 `endMark<数字>` → 拿 exitCode
-- 超过 `timeoutMs`（默认 600000ms）→ exitCode 为 `null`，附 `userText: "命令超过 10 分钟还没结束，已放弃等待。"`
+- 收到 `endMark<数字>`（cmd 分支是 `<endMark>[<数字>]`）→ 拿 exitCode
+- 超过 `timeoutMs`（默认 600000ms）→ exitCode 为 `null`，附 `userText: timeoutTextFor(实际生效的 timeoutMs)`
+  （0.5.0 D7：文案按**本次实际时限**生成，不再写死「10 分钟」；600000ms 时与旧的
+  `USER_TEXT_TIMEOUT` 逐字相同）
 
 **静默不判死（0.5.0 需求 6）**：命令长时间没有新输出**不再**被当成「结束了」。
 没输出只记 `COMMAND_IDLE_LONG` 日志（每 30 秒一条，带 `idleMs` / `durationMs`），
@@ -359,6 +373,53 @@ export function buildCmdProbePayload(nonce) {
   表现是静默/总超时，而不是家族判错）。
 
 发送 `EXEC_UNSUPPORTED` 时，模型应改为只用文字回答并给出命令列表，不再调 `run_command`。
+
+#### 4.4.2 cmd.exe 的行预处理（0.5.0 R1，SSH 到 Windows）
+
+交互式 `cmd.exe` 的**逐行读输入缓冲**语义会让「要读 stdin 的命令」把我们的后续行
+（包括结束标记那行）当成**答案吃掉**——实测原始输出里能直接看到
+`your input:echo __MT_E_xxxx__%ERRORLEVEL%`，命令于是撞总超时被判失败。
+所以 cmd 分支的载荷在拼接前**逐行**过 `fixCmdLine()`（`splitCmdSegments()` 按顶层 `&` 切段）。
+
+**一、`setlocal` / `!VAR!` 在本机不可用（别再试延迟展开）**
+
+真 PTY 实测：本机交互式 cmd 的 `setlocal` 连**作用域都不建立**，开关参数（`enabledelayedexpansion`）
+被完全忽略，`!VAR!` 永远**原样输出**（不是拒绝，是不展开）：
+
+```
+setlocal enabledelayedexpansion
+cmd /c exit 7
+echo E=[!ERRORLEVEL!]     →  E=[!ERRORLEVEL!]      ← 原样，未展开
+```
+
+所以早期设计里「`setlocal enabledelayedexpansion` + `call echo %%__mt_e%%`」的方案**被实测证伪**，
+已全部移除。**不要再尝试延迟展开**（`cmd /v:on /c "…"` 子进程也拿不到父进程的 ERRORLEVEL）。
+
+**二、退出码靠 `call echo <endMark>[%ERRORLEVEL%]` 的二次展开**
+
+`call` 让 `%ERRORLEVEL%` 在**二次展开**时才求值，拿到上一条命令刚写入的**新鲜**退出码；
+普通 `echo` 拿到的是整批行被解析时的**旧**值（实测 `cmd /c exit 3` 之后 `echo` 报 0、`call echo` 报 3）。
+输出格式是 `<endMark>[N]`（**带中括号**，与 bash / PowerShell 分支的 `<endMark>N` 不同）——
+因为 PTY 会把这行**回显**出来（回显里是字面量 `%ERRORLEVEL%`），有括号才能把回显与真结果分开。
+`splitBuffer()` 两套格式都认（§4.2）。
+
+**三、读 stdin 的段一律改写成不读 stdin 的等价形式**
+
+| 原写法 | 改成 | 为什么 |
+|---|---|---|
+| `timeout /t N …` | `ping -n N+1 127.0.0.1 >nul` | `timeout` 会吃掉后续待处理的行；加 `<nul` 它又**立刻报错退出**（实测 exit 1，不等待），语义就错了。`ping` 静默等 N 秒、不读 stdin、退出码干净 |
+| `pause` / `set /p` / `choice` | 追加 `<nul` | 从 NUL 设备读 → 立刻得到 EOF，不再吃后续行 |
+| 已含 `< file` 的段 | **不动** | 用户自己重定向了 stdin，尊重用户意图 |
+
+切段规则（`splitCmdSegments()`）：只按**顶层** `&` 切；`&&`、双引号内的 `&`、
+`>&` / `2>&1` 这类重定向里的 `&` 都**不算**分隔符。
+一段都不用改时 `fixCmdLine()` **逐字返回原行**（不改写就不动用户的空格/引号）。
+
+**四、多行命令按行发，每行独立预处理**
+
+命令本体的 `\r\n` 先归一成 `\n`，再 `split("\n")` 逐行走 `fixCmdLine()`，最后用 `\r` 拼回。
+所以 `pause` 与 `echo done` 各在一行时，只有 `pause` 那一行被加 `<nul`。
+批次里的其它行（开头 `echo <startMark>` 与结尾 `call echo …`）不参与预处理。
 
 ### 4.5 铁律
 
