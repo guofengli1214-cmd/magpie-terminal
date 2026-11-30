@@ -5,6 +5,8 @@
 // socket 关闭 → 该 owner 的会话转入 orphaned，各起一个 ORPHAN_GRACE_MS 定时器；
 // 到期无人认领 → 走正常 close(id)。收到 pty.attach{id} → 取消定时器、改由新 socket 持有、
 // 回 session.resumed。
+// 「有人认领」包括「这个终端里还有 AI 任务在跑」—— AI 任务按**终端** id 查
+// （agent.taskForTerminal），见 checkExpired。
 //
 // 单用户 loopback 服务：任何通过鉴权的连接都可以 attach/close 任意会话，
 // 不做 per-socket 隔离（这是有意为之，别自作聪明加）。
@@ -26,6 +28,8 @@ export const WS_PATH = "/ws";
  * 取值等于前端重连退避上限（app/core/constants.js 的 RECONNECT_MAX_MS），
  * 这样短抖动不会杀会话，而刷新后的新页面（store 为空）永远不会 attach 旧 id，
  * 10 秒后自然回收。
+ * 注：这个终端里还有 AI 任务在跑时不回收（宽限期顺延），AI 任务按**终端** id 查，
+ * 见 checkExpired 里的 taskForTerminal。
  */
 export const ORPHAN_GRACE_MS = 10000;
 
@@ -306,8 +310,9 @@ export function attachWebSocket(opts) {
     current.timer = null;
     // 宽限期内没人 attach → 正常关闭（kill + 坑 2 的约 1.07 秒延迟）。
     if (current.state === "orphaned" && !current.socket) {
-      // 0.4.0 需求 7：AI 任务还在这个终端里跑 → 不许回收 PTY，隔一个宽限期再看。
-      if (agent.taskForSession(id)) {
+      // 0.5.0：这里拿到的是终端 PTY id，必须用 taskForTerminal 查（旧代码用
+      // taskForSession 查 AI 会话 id，永远 miss，等于没有保护）。
+      if (typeof agent.taskForTerminal === "function" && agent.taskForTerminal(id)) {
         current.timer = setTimeout(() => checkExpired(id), ORPHAN_GRACE_MS);
         return;
       }
