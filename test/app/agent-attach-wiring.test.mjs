@@ -72,16 +72,22 @@ function blockAfter(source, startMarker, label) {
 test("需求6：agent.attach 只在 handleWsStatus 里发（且只发一次）", () => {
   const handleWsStatus = blockAfter(APP_CODE, "function handleWsStatus(status) {", "handleWsStatus");
   assert.ok(
-    handleWsStatus.includes('type: "agent.attach"'),
+    handleWsStatus.includes("sendAgentAttach("),
     "handleWsStatus 里必须发 agent.attach：服务端 F2 做到了断线不杀任务，前端不发就永远接不回来",
   );
   assert.ok(
     handleWsStatus.includes("agentStore.currentServerSessionId()"),
     "只认当前会话的已落盘 id（草稿 draft: 服务端不认识，别发）",
   );
+  // 0.5.0 F3：整页刷新后 store 是空的，currentServerSessionId() 必为 null ——
+  // 只能靠 localStorage 里记着的「上次落盘的会话 id」补发，两个候选都要试。
   assert.ok(
-    handleWsStatus.includes("resumePendingAgentAttach"),
-    "要有一个「已发过、还在等 agent.state」的集合，否则每次 open 都会重发",
+    handleWsStatus.includes("recallAiSession()"),
+    "刷新后 store 是空的，open 分支必须也试 recallAiSession()（否则正在跑的任务永远接不回来）",
+  );
+  assert.ok(
+    handleWsStatus.includes("sendAgentAttach"),
+    "要有一个统一的 attach 发送点（三处登记一起做，否则每次 open 都会重发）",
   );
   // 整个 app.js 里恰好一处（别的分支不许偷偷再发一份）。
   const hits = [...APP_CODE.matchAll(/type:\s*"agent\.attach"/g)].length;
@@ -99,9 +105,12 @@ test('需求6：case "agent.state" 走 agentStore.onState（不许当成 agent.s
   const body = blockAfter(APP_CODE.slice(at), 'case "agent.state": {', "agent.state 分支");
   assert.ok(body.includes("agentStore.onState("), "必须调用 store 的续接方法 agentStore.onState(");
   assert.equal(body.includes("agentStore.onStart("), false, "不许当成 agent.start（那会凭空开一轮）");
+  // 0.5.0 F3：回应到了要把三处登记一起清（resumePendingAgentAttach / pendingAttachIds /
+  // aiAttachWait），都收在 settleAgentAttach 里 —— 所以这里断言的是它，而不是
+  // 只删 pending 集合的那一行（那样定时器和 FIFO 队列会漏下来）。
   assert.ok(
-    body.includes("resumePendingAgentAttach.delete("),
-    "收到 agent.state 就要把该 id 从 pending 集合里删掉",
+    body.includes("settleAgentAttach("),
+    "收到 agent.state 就要把该 id 从 pending 集合与 attach 等待队列里删掉",
   );
 });
 
@@ -129,6 +138,10 @@ test("需求6：TASK_NOT_FOUND 的静默分支在 agentStore.onError 之前", ()
   assert.match(guard, /code\s*===\s*"TASK_NOT_FOUND"/);
   assert.match(guard, /!frame\.requestId/, "服务端用 requestId:\"\" 标记它不是任何 agent.run 的失败");
   assert.match(guard, /return;/, "命中就必须直接 return，不许继续往下走");
+  // 0.5.0 F3：TASK_NOT_FOUND 不再一律静默 —— 服务端这帧不带 aiSessionId，
+  // 只能按 FIFO 从 pendingAttachIds 认领一条刚发出去的 attach 并收尾成 done。
+  assert.ok(guard.includes("pendingAttachIds"), "TASK_NOT_FOUND 要认领一条等待中的 attach（否则刷新后永远停在「在跑」）");
+  assert.ok(guard.includes("applyAttachResult("), "认领到就调 applyAttachResult(id, \"gone\") 收尾");
 });
 
 /* ---------------------------------------------------------------- AC4 */
