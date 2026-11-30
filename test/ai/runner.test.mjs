@@ -28,6 +28,7 @@ import {
   makeMarks,
   probeMarkerSeen,
   shellFamilyOf,
+  timeoutTextFor,
   splitBuffer,
   stripAnsi,
   stripTerminalNoise,
@@ -469,6 +470,26 @@ test("splitBuffer：完全没出现 startMark 时 found=false", () => {
   assert.equal(splitBuffer("nothing here", startMark, endMark).found, false);
 });
 
+// ------------------------------- 0.5.0-R1b：cmd 分支的中括号退出码格式
+test("splitBuffer：cmd 分支的 <endMark>[N] 格式（带中括号）也能取到退出码", () => {
+  // cmd 分支的结束标记是 `call echo <endMark>[%ERRORLEVEL%]`，真输出形如 `__MT_E_x__[7]`。
+  // 中括号不是装饰：PTY 会把那一行回显出来（回显里是字面量 `%ERRORLEVEL%`），
+  // 有括号才能把「回显」和「真结果」分开。bash / PS 分支仍是 `<endMark><数字>`。
+  const { startMark, endMark } = makeMarks("ab12");
+  const split = splitBuffer(`${startMark}\r\ncmd out\r\n${endMark}[7]\r\n`, startMark, endMark);
+  assert.equal(split.finished, true);
+  assert.equal(split.exitCode, 7);
+  assert.equal(split.output, "cmd out");
+});
+
+test("splitBuffer：旧的无括号格式 <endMark><数字> 不回归（bash / PS 分支）", () => {
+  const { startMark, endMark } = makeMarks("ab12");
+  const split = splitBuffer(`${startMark}\r\nboom\r\n${endMark}7\r\n`, startMark, endMark);
+  assert.equal(split.finished, true);
+  assert.equal(split.exitCode, 7);
+  assert.equal(split.output, "boom");
+});
+
 // ------------------------------------------------------------------ probe
 
 test("probe：读到 __MT_PROBE_<nonce>__ok → 支持", async () => {
@@ -560,7 +581,8 @@ test("AC9：总超时 → exitCode null + 协议原文的中文 userText", async
   const result = await runner.run({ sessionId: "s1", command: "hang" });
   assert.equal(result.exitCode, null);
   assert.equal(result.code, "EXEC_TIMEOUT");
-  assert.equal(result.userText, USER_TEXT_TIMEOUT);
+  // 文案按**本次实际生效的**时限生成（不是写死的「10 分钟」）：这里是 150ms → 至少 1 秒。
+  assert.equal(result.userText, timeoutTextFor(150));
 });
 
 test("静默判定只算本命令自己的输出（别的会话的输出不算数）", async () => {
@@ -885,7 +907,8 @@ test("修复1：总超时不随静默阈值放宽（挂住的命令仍按 timeou
   const elapsed = Date.now() - startedAt;
   assert.equal(result.code, "EXEC_TIMEOUT");
   assert.equal(result.exitCode, null);
-  assert.equal(result.userText, USER_TEXT_TIMEOUT);
+  // 文案跟实际时限走：300ms 的时限说「1 秒」（Math.max(1, round) 兜底），不说「10 分钟」。
+  assert.equal(result.userText, timeoutTextFor(300));
   assert.ok(elapsed >= 290 && elapsed < 1500, `必须在总超时附近返回，实际 ${elapsed}ms`);
 });
 
@@ -983,10 +1006,10 @@ test("cmd：shellFamilyOf 认 cmd / cmd.exe，且放在 powershell 判断之后"
   assert.equal(shellFamilyOf("cmd.exe.bak"), "bash");
 });
 
-test("cmd：buildCmdPayload 逐字等于 §2.1 的模板", () => {
+test("cmd：buildCmdPayload 用 call echo 取新鲜退出码", () => {
   assert.equal(
     buildCmdPayload("dir", "__S__", "__E__"),
-    "echo __S__\rdir\recho __E__%ERRORLEVEL%\r",
+    "echo __S__\rdir\rcall echo __E__[%ERRORLEVEL%]\r",
   );
   // 行尾一律 CR：用 \n 不会被 cmd 当成提交。
   assert.ok(buildCmdPayload("dir", "__S__", "__E__").endsWith("\r"), "必须用 CR 结尾");
@@ -994,11 +1017,11 @@ test("cmd：buildCmdPayload 逐字等于 §2.1 的模板", () => {
 
 test("cmd：多行命令按行提交，CRLF 先归一成 CR", () => {
   const payload = buildCmdPayload("a\r\nb", "__S__", "__E__");
-  assert.equal(payload, "echo __S__\ra\rb\recho __E__%ERRORLEVEL%\r");
+  assert.equal(payload, "echo __S__\ra\rb\rcall echo __E__[%ERRORLEVEL%]\r");
   assert.equal(payload.includes("\n"), false, "不得含裸 \n");
   assert.equal(payload.includes("\r\r"), false, "不得出现双 CR");
   const multi = buildCmdPayload("echo 1\n\necho 2", "__S__", "__E__");
-  assert.equal(multi, "echo __S__\recho 1\r\recho 2\recho __E__%ERRORLEVEL%\r");
+  assert.equal(multi, "echo __S__\recho 1\r\recho 2\rcall echo __E__[%ERRORLEVEL%]\r");
 });
 
 test("cmd：buildCmdProbePayload 是 cmd 的 echo 探测串（CR 结尾）", () => {
@@ -1068,7 +1091,8 @@ test("0.5.0-Q：默认策略下一直没输出 → 只由总超时结束（EXEC_
   });
   const result = await runner.run({ sessionId: "s1", command: "sleep 3600" });
   assert.equal(result.code, "EXEC_TIMEOUT");
-  assert.equal(result.userText, USER_TEXT_TIMEOUT);
+  // 文案跟实际时限走：700ms → 「1 秒」，不是写死的「10 分钟」。
+  assert.equal(result.userText, timeoutTextFor(700));
   assert.equal(result.exitCode, null);
   assert.notEqual(result.code, "EXEC_QUIET", "默认策略不该有静默判死");
 });
