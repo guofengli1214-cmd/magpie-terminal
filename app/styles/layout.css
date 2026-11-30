@@ -146,7 +146,7 @@ html, body {
   background: var(--term-bg);
   min-width: 0;
   overflow: hidden;
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 [data-role="terminal-host"] {
@@ -212,9 +212,10 @@ html, body {
   border-radius: var(--term-radius-md);
   box-shadow: -3px 0 12px var(--term-shadow);
   cursor: pointer;
-  /* right 也要过渡：开合抽屉时图标是跟着滑过去的，不是瞬移。 */
+  /* 只过渡颜色与透明度：right 是布局属性，过渡它每帧都要重排
+     （ui-ux-pro-max 的 Transform Performance 明令禁止）。
+     抽屉开合时把手会瞬间挪到抽屉左缘 —— 那一刻正被抽屉盖住，看不出来。 */
   transition:
-    right 0.18s cubic-bezier(0.4, 0, 0.2, 1),
     background 0.12s,
     color 0.12s,
     opacity 0.12s;
@@ -268,14 +269,14 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 16px;
-  height: 16px;
+  min-width: 18px;
+  height: 18px;
   padding: 0 4px;
   box-sizing: border-box;
   border-radius: 999px;
   background: var(--term-danger);
   color: var(--term-danger-fg);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 700;
   box-shadow: 0 0 0 2px var(--term-panel-2);
 }
@@ -337,4 +338,23 @@ html, body {
 
 .xterm-viewport {
   scrollbar-color: var(--term-scrollbar) transparent;
+}
+
+/* ------------------------------------------------------------------ *
+ * 减少动态效果：把全套过渡/动画压到 0.01ms（视觉上等于直接切换）。
+ *
+ * ui-ux-pro-max 的 Reduced Motion 是 High 级要求：抽屉平移、把手位移、
+ * 手柄加宽、开关滑动这些都要能被用户关掉。放在 layout.css 末尾，
+ * 用 !important 压住组件层自己写的过渡（components.css 晚加载）。
+ * `scroll-behavior` 一并关掉，免得长列表里出现平滑滚动。
+ * ------------------------------------------------------------------ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
 }

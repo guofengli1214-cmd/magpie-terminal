@@ -1,23 +1,28 @@
-// 0.4.0 需求 4/5：终端右侧的 AI 气泡列（取代 0.3.0 的浮层确认卡）的静态契约。
+// 0.5.0 前端·气泡重写：终端右侧 AI 气泡列的契约 + **真跑**的行为断言。
 //
-// 为什么是源码级断言而不是 DOM 单测：本仓没有 jsdom / happy-dom（见
-// download-dir-ui.test.mjs 的说明），气泡列依赖真实布局（25% / 60% 宽度）、
-// backdrop-filter 与真点击，只能在真浏览器里证。这里锁死的是「别人改回去会当场红」
-// 的那几条源码事实：
-//   * 只画最后一轮 + 待确认（历史在抽屉里，不在这里重画一遍）
-//   * 审批走注入的 onApprove（app.js 的唯一实现），不自己拼 agent.approve 帧
-//   * 不回落 document.body、不要求再改骨架
-//   * DOM 契约（data-role / class / data-kind / data-status）逐字
-//   * 宽度是 25%→60%，半透明只用 color-mix + transparent，段里没有颜色字面量
-//   * 旧模块（approval-popover）从源码 / 测试 / CSS 里彻底消失
+// 0.4.0 那一版测试几乎全是源码字符串断言（`root.textContent = ""`、
+// `const turn = turns[turns.length - 1]`、`-webkit-line-clamp`、
+// `body: summary.slice(0, SUMMARY_TEXT_LIMIT)` …），而这几条正是 0.5.0 要改掉的行为，
+// 所以它们被换成了「等价意图」的新断言（R1–R7 一一对应，见每组的注释）：
 //
-// 行为验证交给 .dispatch/0.4.0/b3d/probe-bubbles.mjs（真 Chrome + CDP）。
+//   R1 模块契约 / 无 mount 降级 / 无 window.prompt·confirm·alert / 无 emoji
+//   R2 DOM 结构与 class 链、五 kind、七项 STATUS_GLYPH、审批按钮 data-role 与文案
+//   R3 可见性、只读 snapshot、审批点数与 dataset.approvalId、MAX_BUBBLES 从最早丢
+//   R4 执行 / 跳过两条 safeApprove 逐字、失败提示逐字、不自己发 ws 帧
+//   R5 index.html 挂载点位置、app.js 接线（mount / onApprove→approveAgent）、刷新点
+//   R6 旧 approval-popover 彻底不存在、__termDebugBubbles 存在且探针字段齐
+//   R7 CSS 气泡段：段头逐字、选择器与关键声明在位、段内无颜色字面量
+//
+// 行为部分**真跑模块**（不是猜源码）：仓里没有 jsdom（见 download-dir-ui.test.mjs
+// 的说明），但气泡列只用到 createElement / createTextNode / append / insertBefore /
+// remove / querySelector 这几个 API，下面这份 DOM 桩就足够把真实的 createAgentBubbles
+// 跑起来 —— 增量渲染、滚动保持、markdown 降级、diff 卡这些只能这么证。
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..", "..");
@@ -58,22 +63,253 @@ function blockOf(css, selector) {
 const SECTION_MARKER =
   "/* =====================================================================\n * 气泡列（0.4.0 需求 4/5：抽屉收起时 AI 过程贴终端右侧显示）";
 
-/* ------------------------------------------------- R1：组件形态与导出 */
+/** 气泡段的**正文**（段头注释结束后到文件末尾 / 下一个段头为止）。 */
+function bubbleSection() {
+  const start = COMPONENTS_CSS.indexOf(SECTION_MARKER);
+  assert.ok(start >= 0, "「气泡列」段头必须逐字存在");
+  // 段头注释的结尾 */ 之后才是真声明；从 */ 后面切，注释里的词就不会被 grep 到。
+  const headEnd = COMPONENTS_CSS.indexOf("*/", start + SECTION_MARKER.length);
+  assert.ok(headEnd > start, "段头注释必须闭合");
+  const after = headEnd + 2;
+  const next = COMPONENTS_CSS.indexOf("/* =====================================================================", after);
+  return COMPONENTS_CSS.slice(after, next > after ? next : COMPONENTS_CSS.length);
+}
 
-test("R1：agent-bubbles.js 默认导出 createAgentBubbles(options = {}) → { render, destroy, element }", () => {
+/** 段内去注释的声明（AC3/AC4/AC5 的 grep 都用它，免得把说明文字算进去）。 */
+const SECTION_CODE = bubbleSection().replace(/\/\*[\s\S]*?\*\//g, "");
+
+/* ================================================================ DOM 桩 */
+
+/**
+ * 「够用」的 fake DOM。
+ *
+ * 刻意只实现气泡列真正用到的 API：createElement / createTextNode、append / appendChild /
+ * insertBefore / remove / removeChild、querySelector(All) / getElementsByClassName，以及
+ * textContent / innerHTML / dataset / className / open 这几个字段。
+ *
+ * class 选择器靠 `className` 字段匹配（气泡列只用 `.bubble-head` / `.bubble-body`
+ * 这类单类选择器，不需要真选择器引擎）。
+ */
+function fakeElement(tag) {
+  const attributes = {};
+  /** camelCase dataset 字段 → data-* 属性名（真实 DOM 里两者是同一份数据）。 */
+  const attrName = (prop) => `data-${String(prop).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+  const node = {
+    tagName: String(tag || "").toUpperCase(),
+    nodeType: 1,
+    children: [],
+    attributes,
+    dataset: new Proxy(
+      {},
+      {
+        get: (_, prop) => attributes[attrName(prop)],
+        set: (_, prop, value) => {
+          attributes[attrName(prop)] = String(value);
+          return true;
+        },
+        deleteProperty: (_, prop) => {
+          delete attributes[attrName(prop)];
+          return true;
+        },
+        has: (_, prop) => attrName(prop) in attributes,
+      },
+    ),
+    className: "",
+    style: {},
+    open: false,
+    hidden: false,
+    scrollTop: 0,
+    clientHeight: 0,
+    scrollHeight: 0,
+    _text: "",
+    _html: "",
+    parentNode: null,
+    get firstChild() {
+      return this.children[0] || null;
+    },
+    get nextSibling() {
+      const parent = this.parentNode;
+      if (!parent) return null;
+      const index = parent.children.indexOf(this);
+      return index >= 0 ? parent.children[index + 1] || null : null;
+    },
+    set textContent(value) {
+      this._text = value === undefined || value === null ? "" : String(value);
+      this._html = "";
+      for (const child of this.children) child.parentNode = null;
+      this.children = [];
+    },
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this.children.map((child) => child.textContent).join("");
+    },
+    set innerHTML(value) {
+      this._html = value === undefined || value === null ? "" : String(value);
+    },
+    get innerHTML() {
+      return this._html;
+    },
+    setAttribute(name, value) {
+      attributes[name] = String(value);
+      if (name === "class") this.className = String(value);
+    },
+    getAttribute(name) {
+      return name in attributes ? attributes[name] : null;
+    },
+    removeAttribute(name) {
+      delete attributes[name];
+    },
+    appendChild(child) {
+      detach(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    append(...items) {
+      for (const item of items) this.appendChild(item);
+    },
+    insertBefore(child, ref) {
+      detach(child);
+      child.parentNode = this;
+      if (!ref) {
+        this.children.push(child);
+        return child;
+      }
+      const index = this.children.indexOf(ref);
+      if (index < 0) this.children.push(child);
+      else this.children.splice(index, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const index = this.children.indexOf(child);
+      if (index >= 0) this.children.splice(index, 1);
+      child.parentNode = null;
+      return child;
+    },
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    },
+    addEventListener(type, fn) {
+      this._listeners = this._listeners || {};
+      (this._listeners[type] = this._listeners[type] || []).push(fn);
+    },
+    dispatch(type) {
+      for (const fn of (this._listeners && this._listeners[type]) || []) fn({ target: this });
+    },
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    },
+    querySelectorAll(selector) {
+      const cls = String(selector).replace(/^\./, "");
+      const out = [];
+      const walk = (n) => {
+        for (const child of n.children) {
+          if (child.nodeType !== 1) continue;
+          if (child.className.split(/\s+/).includes(cls)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    },
+  };
+  return node;
+
+  function detach(child) {
+    if (child && child.parentNode) child.parentNode.removeChild(child);
+  }
+}
+
+function installFakeDocument() {
+  const original = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => fakeElement(tag),
+    createTextNode: (text) => ({ nodeType: 3, parentNode: null, textContent: String(text) }),
+  };
+  return {
+    restore() {
+      if (original === undefined) delete globalThis.document;
+      else globalThis.document = original;
+    },
+  };
+}
+
+let moduleCounter = 0;
+
+/**
+ * 每次都要一份**新的**模块实例：气泡列在模块级持有 `rows` / `markdownCache` 的引用？
+ * 不，rows 是闭包里的 —— 但真实原因是不同 test 里要用不同的 mount / options，
+ * 各自一个 createAgentBubbles 实例最干净（用 query 参数绕开 ESM 缓存）。
+ */
+async function loadFactory() {
+  moduleCounter += 1;
+  const url = pathToFileURL(path.join(REPO, "app", "ui", "agent-bubbles.js")).href;
+  const mod = await import(`${url}?case=${moduleCounter}`);
+  return mod.default;
+}
+
+/** 建一个挂好的实例（fake DOM 必须已经装好）。 */
+async function mountBubbles(options = {}) {
+  const factory = await loadFactory();
+  const mount = fakeElement("div");
+  const bubble = factory({ mount, ...options });
+  return { mount, bubble, root: bubble.element };
+}
+
+/** 快速造一份 agentStore.getSnapshot() 形状的快照。 */
+function snapshot(overrides = {}) {
+  return {
+    currentSessionId: "s-1",
+    status: "running",
+    error: null,
+    turns: [{ round: 1, question: "看看仓库状态", summary: "", streamText: "", steps: [] }],
+    sessionPending: [],
+    ...overrides,
+  };
+}
+
+/** 按 class 取某条气泡里的节点。 */
+function inBubble(node, selector) {
+  return node.querySelector(selector);
+}
+
+/* ============================================================ R1 模块契约 */
+
+test("R1：默认导出 createAgentBubbles(options = {}) → { render, destroy, element }", async () => {
   assert.match(BUBBLES_CODE, /export default function createAgentBubbles\(options = \{\}\)/);
   assert.match(BUBBLES_CODE, /^\s*render,\s*$/m);
   assert.match(BUBBLES_CODE, /destroy\(\)\s*\{/);
   assert.match(BUBBLES_CODE, /get element\(\)\s*\{/);
   assert.match(BUBBLES_CODE, /document\.createElement\(tag\)/, "自建 DOM（同 command-orb 的 el 工厂）");
+
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    assert.equal(typeof bubble.render, "function");
+    assert.equal(typeof bubble.destroy, "function");
+    assert.equal(root, bubble.element);
+    assert.equal(root.getAttribute("data-role"), "agent-bubbles");
+    assert.equal(root.getAttribute("data-visible"), "false", "初始必须是不可见");
+  } finally {
+    fake.restore();
+  }
 });
 
-test("R1：不回落 document.body；不要求改 index.html 以外的骨架", () => {
+test("R1：没有 mount → 空壳（render 返回 null），绝不回落 document.body", async () => {
   assert.equal(/document\.body/.test(BUBBLES_JS), false, "没有 mount 时返回空壳，绝不挂到 body");
-  assert.equal(/index\.html/.test(BUBBLES_JS), false, "气泡列不许要求改骨架");
-  // 空壳要有 render / destroy / element 三个成员，不能是 undefined。
   assert.match(BUBBLES_CODE, /if \(!mount\)\s*\{/);
   assert.match(BUBBLES_CODE, /render: \(\) => null/);
+
+  const fake = installFakeDocument();
+  try {
+    const factory = await loadFactory();
+    const shell = factory({});
+    assert.equal(shell.render(snapshot()), null);
+    assert.equal(shell.element, null);
+    shell.destroy();
+  } finally {
+    fake.restore();
+  }
 });
 
 test("R1：不许 window.prompt / confirm / alert（也不许 emoji）", () => {
@@ -83,7 +319,7 @@ test("R1：不许 window.prompt / confirm / alert（也不许 emoji）", () => {
   assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(BUBBLES_JS), false, "不许用 emoji");
 });
 
-/* ------------------------------------------------- R2：DOM 契约 */
+/* ============================================================== R2 DOM 契约 */
 
 test("R2：DOM 契约逐字（agent-bubbles / agent-bubble / bubble-*）", () => {
   for (const cls of [
@@ -99,26 +335,51 @@ test("R2：DOM 契约逐字（agent-bubbles / agent-bubble / bubble-*）", () =>
   ]) {
     assert.ok(BUBBLES_JS.includes(`"${cls}"`), `缺少 class ${cls}`);
   }
-  // 根：data-role + data-visible="false" 初值。
   assert.match(BUBBLES_CODE, /"data-role": "agent-bubbles"/);
   assert.match(BUBBLES_CODE, /"data-visible": "false"/);
-  // 三段结构固定：head → body（→ actions 仅 approval）。
+  // 三段结构固定：head → body（→ actions 仅 approval），顺序不许调。
   assert.match(BUBBLES_CODE, /node\.append\(head, body\)/);
   assert.match(BUBBLES_CODE, /node\.append\(actions\)/);
 });
 
-test("R2：五类 kind 齐全，data-status 只给 step", () => {
+test("R2：五类 kind 齐全，data-status 只给带状态的种类", async () => {
   for (const kind of ["human", "step", "summary", "error", "approval"]) {
     assert.ok(BUBBLES_JS.includes(`kind: "${kind}"`), `缺少 kind=${kind}`);
   }
-  // data-status 只有 step / approval 传，其它类型不写这个属性。
   assert.match(BUBBLES_CODE, /\.\.\.\(spec\.status \? \{ "data-status": spec\.status \} : \{\}\)/);
   assert.match(BUBBLES_CODE, /"data-kind": spec\.kind/);
-  // 审批气泡两个按钮逐字（执行 / 跳过）。
-  assert.ok(BUBBLES_JS.includes('"data-role": "bubble-approve"'));
-  assert.ok(BUBBLES_JS.includes('"data-role": "bubble-skip"'));
-  assert.ok(BUBBLES_JS.includes('"执行"'));
-  assert.ok(BUBBLES_JS.includes('"跳过"'));
+
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(
+      snapshot({
+        turns: [
+          {
+            round: 1,
+            question: "问题",
+            summary: "结论",
+            streamText: "",
+            steps: [
+              { stepId: "st-1", index: 0, kind: "command", status: "done", command: "ls", output: "a" },
+            ],
+          },
+        ],
+        sessionPending: [
+          { approvalId: "ap-1", round: 1, command: "rm -rf tmp", why: "要清理" },
+        ],
+      }),
+    );
+    const kinds = [...root.children].map((node) => node.dataset.kind);
+    assert.deepEqual(kinds, ["human", "step", "summary", "approval"]);
+    // step / summary 有状态；human / approval 不写 data-status。
+    assert.equal(root.children[0].getAttribute("data-status"), null, "human 不写 data-status");
+    assert.equal(root.children[1].getAttribute("data-status"), "done");
+    assert.equal(root.children[2].getAttribute("data-status"), "done");
+    assert.equal(root.children[3].getAttribute("data-status"), null, "approval 无状态");
+  } finally {
+    fake.restore();
+  }
 });
 
 test("R2：状态符号表逐字（pending · / running ◐ / awaiting ! / done ✓ / failed ✗ / denied ✗ / skipped –）", () => {
@@ -138,69 +399,166 @@ test("R2：状态符号表逐字（pending · / running ◐ / awaiting ! / done 
   ]) {
     assert.ok(table.includes(line), `状态符号表缺少 ${line}`);
   }
+  assert.match(BUBBLES_CODE, /const MAX_BUBBLES = 40;/);
 });
 
-test("R2：只有 approval 气泡带按钮（其它类型不画 bubble-actions）", () => {
+test("R2：只有 approval 气泡带按钮（执行 / 跳过 + data-role 逐字）", async () => {
   assert.match(BUBBLES_CODE, /if \(spec\.kind === "approval"\)\s*\{/);
+  assert.ok(BUBBLES_JS.includes('"data-role": "bubble-approve"'));
+  assert.ok(BUBBLES_JS.includes('"data-role": "bubble-skip"'));
+  assert.ok(BUBBLES_JS.includes('"执行"'));
+  assert.ok(BUBBLES_JS.includes('"跳过"'));
+
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(
+      snapshot({
+        sessionPending: [{ approvalId: "ap-9", round: 1, command: "npm i", why: "装依赖" }],
+      }),
+    );
+    const approval = root.children.find((node) => node.dataset.kind === "approval");
+    assert.ok(approval, "应当有审批气泡");
+    const actions = inBubble(approval, ".bubble-actions");
+    assert.ok(actions, "审批气泡必须有 .bubble-actions");
+    const buttons = actions.querySelectorAll?.(".bubble-btn") || [];
+    assert.equal(buttons.length, 2, "只有两个按钮");
+    assert.equal(actions.children[0].getAttribute("data-role"), "bubble-approve");
+    assert.equal(actions.children[0].textContent, "执行");
+    assert.equal(actions.children[1].getAttribute("data-role"), "bubble-skip");
+    assert.equal(actions.children[1].textContent, "跳过");
+    // 其它 kind 一条都不许带按钮。
+    const others = root.children.filter((node) => node.dataset.kind !== "approval");
+    for (const node of others) assert.equal(inBubble(node, ".bubble-actions"), null);
+  } finally {
+    fake.restore();
+  }
 });
 
-/* ------------------------------------------------- R3：渲染规则 */
+/* ================================================================ R3 渲染 */
 
-test("R3：可见性 = 抽屉关着 + 有当前会话 + 至少一轮（写 dataset.visible，不可见就清空返回）", () => {
+test("R3：可见性 = 抽屉关着 + 有当前会话 + 至少一轮（写 dataset.visible，不可见不清 DOM）", async () => {
   assert.match(
     BUBBLES_CODE,
     /const visible =\s*\n?\s*!isDrawerOpen\(\) && data\.currentSessionId && Array\.isArray\(data\.turns\) && data\.turns\.length > 0;/,
     "可见性必须同时看 isDrawerOpen() / currentSessionId / turns.length",
   );
   assert.match(BUBBLES_CODE, /root\.dataset\.visible = visible \? "true" : "false";/);
-  assert.match(BUBBLES_CODE, /root\.textContent = "";\s*\n\s*return \{ visible: false, count: 0 \};/);
+
+  const fake = installFakeDocument();
+  try {
+    let drawerOpen = false;
+    const { bubble, root } = await mountBubbles({ isDrawerOpen: () => drawerOpen });
+    assert.equal(bubble.render(snapshot()).visible, true);
+    assert.equal(root.getAttribute("data-visible"), "true");
+
+    const before = root.children.length;
+    drawerOpen = true;
+    assert.equal(bubble.render(snapshot()).visible, false);
+    assert.equal(root.getAttribute("data-visible"), "false");
+    assert.equal(root.children.length, before, "不可见不许清空 DOM（下次打开直接恢复）");
+
+    // 没有会话 / 没有轮次也是不可见。
+    assert.equal(bubble.render(snapshot({ currentSessionId: null })).visible, false);
+    assert.equal(bubble.render(snapshot({ turns: [] })).visible, false);
+  } finally {
+    fake.restore();
+  }
 });
 
-test("R3：只取最后一轮（历史留在抽屉里）", () => {
-  assert.match(BUBBLES_CODE, /const turn = turns\[turns\.length - 1\] \|\| \{\};/);
-  // 不许遍历所有轮次（那等于在气泡里重画整条时间线）。
-  assert.equal(/for \(const turn of turns\)/.test(BUBBLES_CODE), false);
+test("R3：只读快照（不改传入对象）+ 返回 { visible, count } + dataset.count 同步", async () => {
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    const input = snapshot({
+      turns: [
+        {
+          round: 1,
+          question: "q",
+          summary: "s",
+          streamText: "",
+          steps: [
+            { stepId: "st-1", index: 0, kind: "command", status: "done", command: "ls", output: "x" },
+          ],
+        },
+      ],
+    });
+    const frozen = JSON.stringify(input);
+    const result = bubble.render(input);
+    assert.equal(JSON.stringify(input), frozen, "render 不许改 snapshot（连字段顺序都不许动）");
+    assert.deepEqual(result, { visible: true, count: 3 });
+    assert.equal(root.dataset.count, "3", "dataset.count 必须与 count 一致");
+
+    bubble.render(snapshot());
+    assert.equal(root.dataset.count, "1");
+  } finally {
+    fake.restore();
+  }
 });
 
-test("R3：正文截断 —— 命令第一行 80 字 / 结论 240 字 / userText 优先", () => {
-  assert.match(BUBBLES_CODE, /const STEP_TEXT_LIMIT = 80;/);
-  assert.match(BUBBLES_CODE, /const SUMMARY_TEXT_LIMIT = 240;/);
-  assert.match(BUBBLES_CODE, /const body = \(userText \|\| firstLine\(step\.command\)\)\.slice\(0, STEP_TEXT_LIMIT\);/);
-  assert.match(BUBBLES_CODE, /body: summary\.slice\(0, SUMMARY_TEXT_LIMIT\)/);
-  // userText 优先：step.userText 存在时不看 command。
-  assert.match(BUBBLES_CODE, /const userText = pickText\(step\.userText\);/);
-});
-
-test("R3：待确认来自 sessionPending，body = why 优先、否则命令第一行", () => {
-  assert.match(BUBBLES_CODE, /const pending = Array\.isArray\(data\.sessionPending\)/);
-  assert.match(
-    BUBBLES_CODE,
-    /pickText\(approval\.why\) \|\| firstLine\(approval\.command\)\.slice\(0, STEP_TEXT_LIMIT\)/,
-  );
-  // approvalId 记在节点上（渲染与点击之间可能来新帧）。
+test("R3：待确认来自 sessionPending，dataset.approvalId 记在审批气泡上", async () => {
+  assert.match(BUBBLES_CODE, /const pending = Array\.isArray\(data\.sessionPending\) \? data\.sessionPending : \[\];/);
   assert.match(BUBBLES_CODE, /node\.dataset\.approvalId = String\(approvalId\);/);
+
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(
+      snapshot({
+        sessionPending: [
+          { approvalId: "ap-1", round: 1, command: "ls" },
+          { approvalId: "ap-2", round: 1, path: "a.txt", kind: "edit" },
+        ],
+      }),
+    );
+    const approvals = root.children.filter((node) => node.dataset.kind === "approval");
+    assert.equal(approvals.length, 2, "两条待确认就要两条气泡");
+    assert.equal(approvals[0].dataset.approvalId, "ap-1");
+    assert.equal(approvals[1].dataset.approvalId, "ap-2");
+  } finally {
+    fake.restore();
+  }
 });
 
-test("R3：出错显示 error.userText，没有才回落 error.code", () => {
-  assert.match(BUBBLES_CODE, /if \(data\.error\)\s*\{/);
+test("R3：出错气泡显示 error.userText，没有才回落 error.code", async () => {
   assert.match(BUBBLES_CODE, /pickText\(data\.error\.userText\) \|\| pickText\(data\.error\.code\)/);
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(snapshot({ error: { userText: "内核崩了", code: "INTERNAL" } }));
+    const error = root.children.find((node) => node.dataset.kind === "error");
+    assert.ok(error, "有 error 就要有出错气泡");
+    assert.match(error.textContent, /内核崩了/);
+    bubble.render(snapshot({ error: { code: "INTERNAL" } }));
+    const again = root.children.find((node) => node.dataset.kind === "error");
+    assert.match(again.textContent, /INTERNAL/);
+  } finally {
+    fake.restore();
+  }
 });
 
-test("R3：最多 40 条（超了从最早的丢）", () => {
+test("R3：最多 40 条（超了从最早的丢，最后一条永远留下）", async () => {
   assert.match(BUBBLES_CODE, /const MAX_BUBBLES = 40;/);
-  assert.match(BUBBLES_CODE, /bubbles\.slice\(bubbles\.length - MAX_BUBBLES\)/);
+  assert.match(BUBBLES_CODE, /specs\.slice\(specs\.length - MAX_BUBBLES\)/);
+
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    const steps = [];
+    for (let i = 0; i < 50; i += 1) {
+      steps.push({ stepId: `st-${i}`, index: i, kind: "command", status: "done", command: `c${i}`, output: "" });
+    }
+    bubble.render(snapshot({ turns: [{ round: 1, question: "", summary: "", streamText: "", steps }] }));
+    assert.equal(root.children.length, 40);
+    // 最早的丢了、最后一条还在（stepId 顺序 + 内容）。
+    assert.match(root.children[0].textContent, /c10/);
+    assert.match(root.children[39].textContent, /c49/);
+  } finally {
+    fake.restore();
+  }
 });
 
-test("R3：整段重建 + 保持滚动位置（贴底才回到底部）", () => {
-  assert.match(
-    BUBBLES_CODE,
-    /const atBottom = root\.scrollTop \+ root\.clientHeight >= root\.scrollHeight - 24;/,
-  );
-  assert.match(BUBBLES_CODE, /root\.textContent = "";/);
-  assert.match(BUBBLES_CODE, /if \(atBottom\) root\.scrollTop = root\.scrollHeight;/);
-});
-
-/* ------------------------------------------------- R4：审批链路 */
+/* ================================================================ R4 审批 */
 
 test("R4：执行 / 跳过分别带 approved: true / false，scope 固定 once", () => {
   assert.match(
@@ -215,7 +573,7 @@ test("R4：执行 / 跳过分别带 approved: true / false，scope 固定 once",
   );
 });
 
-test("R4：safeApprove 调注入的 onApprove；返回 false 时明确提示（不许假装成功）", () => {
+test("R4：safeApprove 调注入的 onApprove；返回 false 时明确提示（不许假装成功）", async () => {
   assert.match(BUBBLES_CODE, /function safeApprove\(payload\)\s*\{/);
   assert.match(BUBBLES_CODE, /ok = onApprove\(payload\) === true;/);
   assert.match(BUBBLES_CODE, /if \(!ok\) notice\(APPROVE_FAILED_TEXT, "error"\);/);
@@ -223,12 +581,41 @@ test("R4：safeApprove 调注入的 onApprove；返回 false 时明确提示（�
     BUBBLES_JS.includes("审批没发出去：连接断了。点状态栏「重连」后重试。"),
     "提示文案必须与 app.js 的 approveAgent 同一句",
   );
-  // 自己不许拼审批帧（唯一实现是 app.js 的 approveAgent）。
   assert.equal(/type: "agent\.approve"/.test(BUBBLES_CODE), false, "气泡列不许自己拼 agent.approve 帧");
   assert.equal(/\bwsClient\b/.test(BUBBLES_CODE), false, "气泡列不认识 ws");
+
+  const fake = installFakeDocument();
+  try {
+    const calls = [];
+    let ok = true;
+    const notices = [];
+    const { bubble, root } = await mountBubbles({
+      onApprove: (payload) => {
+        calls.push(payload);
+        return ok;
+      },
+      onNotice: (text, tone) => notices.push([text, tone]),
+    });
+    bubble.render(snapshot({ sessionPending: [{ approvalId: "ap-7", round: 1, command: "ls" }] }));
+    const approval = root.children.find((node) => node.dataset.kind === "approval");
+    const actions = inBubble(approval, ".bubble-actions");
+    actions.children[0].dispatch("click");
+    actions.children[1].dispatch("click");
+    assert.deepEqual(calls, [
+      { approvalId: "ap-7", approved: true, scope: "once" },
+      { approvalId: "ap-7", approved: false, scope: "once" },
+    ]);
+    assert.deepEqual(notices, [], "成功时不许提示失败");
+
+    ok = false;
+    actions.children[0].dispatch("click");
+    assert.deepEqual(notices, [["审批没发出去：连接断了。点状态栏「重连」后重试。", "error"]]);
+  } finally {
+    fake.restore();
+  }
 });
 
-/* ------------------------------------------------- R5：app.js / index.html 接线 */
+/* ========================================================= R5 接线与挂载 */
 
 test("R5：index.html 有气泡列挂载点，且位于文件面板之后、ai-handle 之前", () => {
   const host = INDEX_HTML.indexOf('data-role="agent-bubbles-host"');
@@ -244,23 +631,20 @@ test("R5：app.js 用 createAgentBubbles 接线（mount 指向挂载点、onAppr
   assert.match(window600, /mount:/, "必须显式传 mount");
   assert.match(window600, /agent-bubbles-host/, "mount 必须指向 index.html 的挂载点");
   assert.match(APP_CODE, /onApprove: \(payload\) => \{[\s\S]{0,120}?approveAgent\(payload\)/);
-  // 审批帧只发一次：仍然只在 approveAgent 里。
   assert.equal((APP_JS.match(/type: "agent\.approve"/g) || []).length, 1, "审批帧只许有一处");
 });
 
 test("R5：app.js 的刷新点已改名（refreshAgentBubbles），旧名字清零", () => {
   assert.match(APP_CODE, /function refreshAgentBubbles\(\)\s*\{\s*\n\s*if \(!agentBubbles\) return null;/);
-  // 所有调用点统一改名：旧函数名与新变量名都不许残留。
   assert.equal(/refreshApprovalPopover/.test(APP_JS), false);
   assert.equal(/approvalPopover/.test(APP_JS), false);
-  // 调用点足够多（帧末尾 / 抽屉开合 / approve 之后 / stop / 订阅 / 构造后初刷）。
   const calls = (APP_CODE.match(/refreshAgentBubbles\(\);/g) || []).length;
   assert.ok(calls >= 8, `刷新点太少（${calls}），漏了某条路径`);
 });
 
-/* ------------------------------------------------- R6：旧模块彻底删掉 */
+/* ========================================================= R6 旧模块 / 探针 */
 
-test("R6：approval-popover 的源码 / 测试 / 样式全部删除", () => {
+test("R6：approval-popover 的源码 / 测试 / 样式全部删除，探针叫 __termDebugBubbles", () => {
   assert.equal(existsSync(path.join(REPO, "app/ui/approval-popover.js")), false, "旧模块还在");
   assert.equal(
     existsSync(path.join(REPO, "test/app/approval-popover.test.mjs")),
@@ -269,25 +653,59 @@ test("R6：approval-popover 的源码 / 测试 / 样式全部删除", () => {
   );
   assert.equal(/\.approval-popover/.test(COMPONENTS_CSS), false, "CSS 里还有 .approval-popover");
   assert.equal(/\.ap-/.test(CSS_STRIPPED), false, "CSS 里还有 .ap- 规则");
-  // 探针钩子也换名了。
   assert.equal(/__termDebugPopover/.test(APP_JS), false);
   assert.match(APP_CODE, /Object\.defineProperty\(window, "__termDebugBubbles"/);
 });
 
-/* ------------------------------------------------- R7：样式 */
-
-test("R7：气泡列段在文件末尾，段头逐字，选择器都归本段", () => {
-  const start = COMPONENTS_CSS.indexOf(SECTION_MARKER);
-  assert.ok(start > 0, "「气泡列」段头必须逐字存在");
-  // 段头之后到文件末尾不许再出现别的段头（本段是最后一段）。
-  const tail = COMPONENTS_CSS.slice(start);
-  const headers = [...tail.matchAll(/\/\* ={69}/g)].length;
-  assert.equal(headers, 1, "气泡列段必须是最后一段");
-  // 球段仍然在气泡列段之前（顺序不动）。
-  assert.ok(COMPONENTS_CSS.indexOf(" * 终端悬浮球") < start);
+test("R6：__termDebugBubbles.measure 给出气泡重写要看的全部字段", () => {
+  const at = APP_CODE.indexOf('Object.defineProperty(window, "__termDebugBubbles"');
+  assert.ok(at > 0);
+  const probe = APP_CODE.slice(at, at + 1800);
+  for (const key of [
+    "visible:",
+    "width:",
+    "mainWidth:",
+    "right:",
+    "bottom:",
+    "mainBottom:",
+    "display:",
+    "bubbleCount:",
+    "headHeights:",
+    "bodyVisible:",
+    "hasTransition:",
+    "scrollTop:",
+    "scrollHeight:",
+  ]) {
+    assert.ok(probe.includes(key), `measure() 缺少 ${key}`);
+  }
+  assert.match(probe, /bubbleCount: root\.children\.length/);
+  assert.match(probe, /transitionDuration/);
 });
 
-test("R7：静止 25%、hover/focus 60%、无 min-width 撑宽", () => {
+/* ================================================================ R7 样式 */
+
+test("R7：气泡列段头逐字存在，且选择器都归本段（不再要求它是最后一段）", () => {
+  const start = COMPONENTS_CSS.indexOf(SECTION_MARKER);
+  assert.ok(start > 0, "「气泡列」段头必须逐字存在");
+  // 0.4.0 的旧断言是「本段必须是文件最后一段」；0.5.0 起允许后面再追加新段
+  // （这条只是允许项：只要段头还在、球段仍在它前面即可）。
+  assert.ok(COMPONENTS_CSS.indexOf(" * 终端悬浮球") < start, "球段仍然在气泡列段之前");
+  // 段内选择器只许是 .agent-bubbles / .agent-bubble / .bubble- 开头（+ 三条定位/隐藏规则）。
+  const selectors = [...SECTION_CODE.matchAll(/(^|\})\s*([^{}@]+)\{/g)].map((m) => m[2].trim());
+  assert.ok(selectors.length >= 20, `选择器数量异常：${selectors.length}`);
+  for (const selector of selectors) {
+    const ok =
+      /^(\.agent-bubbles|\.agent-bubble|\.bubble-)/.test(selector) ||
+      /^html\[data-files-open="true"\]/.test(selector) ||
+      /^\[data-role="app"\]/.test(selector) ||
+      /^\[data-role="main"\]/.test(selector) ||
+      /^\[data-role="bubble-approve"\]/.test(selector) ||
+      /^\.agent-bubbles:hover/.test(selector);
+    assert.ok(ok, `气泡段里出现了不该在这里的选择器：${selector}`);
+  }
+});
+
+test("R7：静止 25%、hover/focus 45%、无 min-width、整列 pointer-events:auto", () => {
   const rootBlock = blockOf(CSS_STRIPPED, ".agent-bubbles");
   assert.ok(rootBlock.length > 0, "缺少 .agent-bubbles 规则");
   assert.match(rootBlock, /position:\s*absolute/);
@@ -295,11 +713,14 @@ test("R7：静止 25%、hover/focus 60%、无 min-width 撑宽", () => {
   assert.match(rootBlock, /z-index:\s*29/);
   assert.match(rootBlock, /width:\s*25%/, "静止宽必须是四分之一终端宽");
   assert.equal(/min-width/.test(rootBlock), false, "不许用 min-width 把气泡列撑超过 25%");
-  assert.match(rootBlock, /pointer-events:\s*none/, "空白区不许吞终端点击");
+  assert.match(rootBlock, /pointer-events:\s*auto/, "整列必须收鼠标（缝隙里也不能缩回去）");
+  assert.match(rootBlock, /gap:\s*4px/);
+  assert.match(rootBlock, /max-height:\s*calc\(100% - 110px\)/);
 
   const hoverBlock = blockOf(CSS_STRIPPED, ".agent-bubbles:hover,\n.agent-bubbles:focus-within");
   assert.ok(hoverBlock.length > 0, "缺少 hover / focus-within 放大规则");
-  assert.match(hoverBlock, /width:\s*60%/);
+  assert.match(hoverBlock, /width:\s*45%/);
+  assert.match(hoverBlock, /max-height:\s*calc\(100% - 110px\)/);
 });
 
 test("R7：文件面板让位 / 抽屉与空态隐藏三条规则都在", () => {
@@ -312,7 +733,6 @@ test("R7：文件面板让位 / 抽屉与空态隐藏三条规则都在", () => 
     '[data-role="main"]:has(> .terminal-empty:not([hidden])) .agent-bubbles',
     '.agent-bubbles[data-visible="false"]',
   ]) {
-    // 三条隐藏选择器同属一个规则块（逗号分组），所以按「选择器 → 紧随的 { … }」取正文。
     const at = CSS_STRIPPED.indexOf(selector);
     assert.ok(at >= 0, `缺少隐藏规则：${selector}`);
     const body = CSS_STRIPPED.slice(CSS_STRIPPED.indexOf("{", at) + 1, CSS_STRIPPED.indexOf("}", at));
@@ -320,18 +740,384 @@ test("R7：文件面板让位 / 抽屉与空态隐藏三条规则都在", () => 
   }
 });
 
-test("R7：气泡半透明（color-mix + transparent）且段里没有颜色字面量", () => {
+test("R7：气泡半透明（color-mix + transparent），段里没有颜色字面量", () => {
   const bubbleBlock = blockOf(CSS_STRIPPED, ".agent-bubble");
   assert.ok(bubbleBlock.length > 0, "缺少 .agent-bubble 规则");
   assert.match(bubbleBlock, /background:\s*color-mix\(in srgb,/, "底色必须走 color-mix");
   assert.match(bubbleBlock, /transparent/, "必须是半透明（不许不透明实色）");
+  assert.match(bubbleBlock, /font-size:\s*12\.5px/, "正文字号 12.5（ui-ux-pro-max 的下限）");
+  assert.match(bubbleBlock, /max-height:\s*56vh/);
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(bubbleBlock), false, "不许出现 hex 颜色");
 
-  const start = COMPONENTS_CSS.indexOf(SECTION_MARKER);
-  const section = COMPONENTS_CSS.slice(start);
-  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(section), false, "气泡段里不许出现颜色字面量");
-  assert.equal(/\brgba?\(/.test(section), false, "不许出现 rgb()/rgba() 字面量");
-  assert.equal(/\bhsla?\(/.test(section), false, "不许出现 hsl()/hsla() 字面量");
-  // 人的话与 AI 的话必须看得出来（human 换底色 + 边框）。
+  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(SECTION_CODE), false, "气泡段里不许出现颜色字面量");
+  assert.equal(/\brgba?\(/.test(SECTION_CODE), false, "不许出现 rgb()/rgba() 字面量");
+  assert.equal(/\bhsla?\(/.test(SECTION_CODE), false, "不许出现 hsl()/hsla() 字面量");
   assert.match(blockOf(CSS_STRIPPED, '.agent-bubble[data-kind="human"]'), /color-mix\(in srgb,/);
+});
+
+/* ================================================= 0.5.0 新增：收起 / 展开 */
+
+test("新增1：收起态把正文与按钮藏起来（display:none），并收紧气泡内边距", () => {
+  const hidden = ".agent-bubbles:not(:hover):not(:focus-within) .bubble-body";
+  assert.match(blockOf(CSS_STRIPPED, hidden), /display:\s*none/, "收起态必须藏正文");
+  assert.match(
+    blockOf(CSS_STRIPPED, ".agent-bubbles:not(:hover):not(:focus-within) .bubble-actions"),
+    /display:\s*none/,
+    "收起态必须藏按钮",
+  );
+  assert.match(
+    blockOf(CSS_STRIPPED, ".agent-bubbles:not(:hover):not(:focus-within) .agent-bubble"),
+    /padding:\s*3px 8px/,
+    "收起态要收紧内边距（高度约 18–22px）",
+  );
+});
+
+test("新增2：容器 pointer-events:auto，段内没有 pointer-events:none", () => {
+  const rootBlock = blockOf(CSS_STRIPPED, ".agent-bubbles");
+  assert.match(rootBlock, /pointer-events:\s*auto/);
+  assert.equal(
+    /pointer-events:\s*none/.test(SECTION_CODE),
+    false,
+    "气泡段里不许再有 pointer-events:none（缝隙会缩回去）",
+  );
+});
+
+test("新增3：气泡段 0 处 transition / animation / @keyframes", () => {
+  assert.equal(/\btransition\s*:/.test(SECTION_CODE), false, "气泡段不许有 transition");
+  assert.equal(/\banimation\s*:/.test(SECTION_CODE), false, "气泡段不许有 animation");
+  assert.equal(/@keyframes/.test(SECTION_CODE), false, "气泡段不许有 @keyframes");
+});
+
+test("新增3b：展开态把正文显式打开（display:block，含 :focus-within）", () => {
+  assert.match(
+    blockOf(CSS_STRIPPED, ".agent-bubbles:hover .bubble-body,\n.agent-bubbles:focus-within .bubble-body"),
+    /display:\s*block/,
+    "展开态必须显式 display:block",
+  );
+  assert.match(blockOf(CSS_STRIPPED, ".bubble-command"), /font-family:\s*var\(--term-mono\)/);
+  assert.match(blockOf(CSS_STRIPPED, ".bubble-actions"), /gap:\s*8px/);
+  const btn = blockOf(CSS_STRIPPED, ".bubble-btn");
+  assert.match(btn, /min-height:\s*32px/, "点击目标至少 32px 高");
+  assert.match(btn, /font-size:\s*12px/);
+  assert.match(
+    blockOf(CSS_STRIPPED, '[data-role="bubble-approve"]'),
+    /color:\s*var\(--term-ok\)/,
+    "执行按钮用 --term-ok",
+  );
+  // 审阅角标四态各有一色（data-review 取 toReviewView().risk 的 safe/caution/danger/none）。
+  for (const state of ["safe", "caution", "danger", "none"]) {
+    assert.match(
+      blockOf(CSS_STRIPPED, `.bubble-review[data-review="${state}"]`),
+      /color:\s*var\(--term-/,
+      `审阅角标缺少 ${state} 这一态`,
+    );
+  }
+  assert.match(blockOf(CSS_STRIPPED, ".bubble-md p"), /margin:/);
+  assert.match(blockOf(CSS_STRIPPED, ".bubble-md code"), /font-family:\s*var\(--term-mono\)/);
+  assert.match(blockOf(CSS_STRIPPED, ".bubble-diff"), /font-family:\s*var\(--term-mono\)/);
+});
+
+/* ================================================ 0.5.0 新增：增量渲染 */
+
+test("新增4：增量渲染 —— 两次 render 节点引用不变，且 render() 里不再整段清空", async () => {
+  assert.equal(
+    /root\.textContent\s*=\s*""/.test(BUBBLES_CODE),
+    false,
+    'render() 里不许再出现 root.textContent = ""',
+  );
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    const first = snapshot({
+      turns: [
+        {
+          round: 1,
+          question: "第一问",
+          summary: "",
+          streamText: "",
+          steps: [
+            { stepId: "st-1", index: 0, kind: "command", status: "running", command: "npm test", output: "" },
+            { stepId: "st-2", index: 1, kind: "command", status: "done", command: "ls", output: "" },
+          ],
+        },
+      ],
+    });
+    bubble.render(first);
+    assert.equal(root.children.length, 3, "human + 两个 step");
+    const [human, stepOne, stepTwo] = root.children;
+
+    // 只改一条正文（第一条 step 的输出），别的都不动。
+    const second = snapshot({
+      turns: [
+        {
+          round: 1,
+          question: "第一问",
+          summary: "",
+          streamText: "",
+          steps: [
+            {
+              stepId: "st-1",
+              index: 0,
+              kind: "command",
+              status: "done",
+              command: "npm test",
+              output: "全部通过",
+            },
+            { stepId: "st-2", index: 1, kind: "command", status: "done", command: "ls", output: "" },
+          ],
+        },
+      ],
+    });
+    bubble.render(second);
+    assert.equal(root.children.length, 3);
+    assert.equal(root.children[0], human, "human 气泡的节点引用必须不变（没重建）");
+    assert.equal(root.children[1], stepOne, "改正文的那条也必须原地更新，不许 replaceChild");
+    assert.equal(root.children[2], stepTwo, "没变的更不许换节点");
+    // 内容确实更新了，状态符号也跟上了。
+    assert.match(stepOne.textContent, /全部通过/);
+    assert.equal(stepOne.getAttribute("data-status"), "done");
+  } finally {
+    fake.restore();
+  }
+});
+
+test("新增5：滚动位置在 render 之间保持不变（不贴底就不动 scrollTop）", async () => {
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    const steps = [];
+    for (let i = 0; i < 12; i += 1) {
+      steps.push({ stepId: `st-${i}`, index: i, kind: "command", status: "done", command: `c${i}`, output: "" });
+    }
+    bubble.render(snapshot({ turns: [{ round: 1, question: "滚起来", summary: "", streamText: "", steps }] }));
+    // 真浏览器里这些由布局给；桩里手动给一份「已经撑开、用户往上翻了」的形状。
+    root.clientHeight = 200;
+    root.scrollHeight = 900;
+    root.scrollTop = 120;
+
+    bubble.render(snapshot({ turns: [{ round: 1, question: "滚起来", summary: "结论", streamText: "", steps }] }));
+    assert.equal(root.scrollTop, 120, "render 不许把用户往上翻的位置弹回去");
+  } finally {
+    fake.restore();
+  }
+});
+
+test("新增6：渲染全部轮次（两轮 → 两条 human，key 覆盖两轮）", async () => {
+  assert.equal(
+    /const turn = turns\[turns\.length - 1\] \|\| \{\};/.test(BUBBLES_CODE),
+    false,
+    "不许再只取最后一轮",
+  );
+  assert.match(BUBBLES_CODE, /turns\.forEach\(/, "要遍历全部轮次");
+
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(
+      snapshot({
+        turns: [
+          { round: 1, question: "第一轮问题", summary: "第一轮结论", streamText: "", steps: [] },
+          { round: 2, question: "第二轮问题", summary: "第二轮结论", streamText: "", steps: [] },
+        ],
+      }),
+    );
+    const humans = root.children.filter((node) => node.dataset.kind === "human");
+    assert.equal(humans.length, 2, "两轮就要两条 human");
+    assert.match(humans[0].textContent, /第一轮问题/);
+    assert.match(humans[1].textContent, /第二轮问题/);
+    assert.ok(root.children.length >= 4, "两轮的结论也要各一条");
+  } finally {
+    fake.restore();
+  }
+});
+
+test("新增7：类型标签逐字（你 / AI · 命令 / AI · 改文件 / AI · 说明 / AI · 回复 / 要你确认 / 要你确认改文件 / 出错）", async () => {
+  for (const tag of [
+    "AI · 命令",
+    "AI · 改文件",
+    "AI · 说明",
+    "AI · 回复",
+    "要你确认",
+    "要你确认改文件",
+    "出错",
+  ]) {
+    assert.ok(BUBBLES_JS.includes(`"${tag}"`), `常量里缺少标签 ${tag}`);
+  }
+
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(
+      snapshot({
+        turns: [
+          {
+            round: 1,
+            question: "问题",
+            summary: "结论",
+            streamText: "",
+            steps: [
+              { stepId: "s1", index: 0, kind: "command", status: "done", command: "ls", output: "" },
+              { stepId: "s2", index: 1, kind: "edit", status: "done", editPath: "a.js", output: "" },
+              { stepId: "s3", index: 2, kind: "note", status: "done", output: "" },
+            ],
+          },
+        ],
+        error: { userText: "崩了" },
+        sessionPending: [
+          { approvalId: "ap-1", round: 1, command: "rm x" },
+          { approvalId: "ap-2", round: 1, kind: "edit", path: "b.js" },
+        ],
+      }),
+    );
+    const tagOf = (kind, index = 0) =>
+      root.children
+        .filter((node) => node.dataset.kind === kind)
+        [index].querySelector(".bubble-tag").textContent;
+    assert.equal(tagOf("human"), "你");
+    assert.equal(tagOf("step", 0), "AI · 命令");
+    assert.equal(tagOf("step", 1), "AI · 改文件");
+    assert.equal(tagOf("step", 2), "AI · 说明");
+    assert.equal(tagOf("summary"), "AI · 回复");
+    assert.equal(tagOf("error"), "出错");
+    assert.equal(tagOf("approval", 0), "要你确认");
+    assert.equal(tagOf("approval", 1), "要你确认改文件");
+    // 收起态只露这三个 span：head 里必须同时有 who / glyph / tag。
+    const head = root.children[0].querySelector(".bubble-head");
+    assert.ok(head, "每条气泡都要有 .bubble-head");
+    assert.equal(head.children.length, 3, "head = who + glyph + tag");
+  } finally {
+    fake.restore();
+  }
+});
+
+test("新增8：正文走 Markdown（.bubble-md 里是 <strong>）；渲染不可用时降级 textContent", async () => {
+  assert.ok(BUBBLES_CODE.includes('import { renderMarkdown } from "../vendor/markdown/markdown.js";'));
+  assert.ok(BUBBLES_CODE.includes("markdownCache"), "要有 64 条缓存（照抄 ai-drawer 的写法）");
+  assert.match(BUBBLES_CODE, /const MARKDOWN_CACHE_MAX = 64;/);
+
+  const fake = installFakeDocument();
+  const originalMarked = globalThis.marked;
+  const originalPurify = globalThis.DOMPurify;
+  try {
+    const { bubble, root } = await mountBubbles();
+
+    // ① 库缺失（node --test 默认如此）：renderMarkdown 返回 null → 纯文本，且不抛。
+    delete globalThis.marked;
+    delete globalThis.DOMPurify;
+    bubble.render(snapshot({ turns: [{ round: 1, question: "q", summary: "**粗体** 文本", streamText: "", steps: [] }] }));
+    const plain = root.children.find((node) => node.dataset.kind === "summary");
+    const plainMd = plain.querySelector(".bubble-md");
+    assert.ok(plainMd, "summary 正文节点要有 .bubble-md");
+    assert.equal(plainMd.getAttribute("data-role"), "bubble-md");
+    assert.match(plainMd.textContent, /\*\*粗体\*\*/, "降级后原文一字不少");
+    assert.equal(plainMd.innerHTML, "", "降级时不许把 null 塞 innerHTML");
+
+    // ② 装上真 marked + 直通清洗器：渲染出 <strong>（换一段新文本，绕开 html|null 缓存）。
+    const markedUrl = pathToFileURL(path.join(REPO, "app", "vendor", "markdown", "marked.umd.js")).href;
+    await import(markedUrl);
+    globalThis.DOMPurify = { sanitize: (html) => html };
+    bubble.render(snapshot({ turns: [{ round: 1, question: "q", summary: "**粗体** 渲染版", streamText: "", steps: [] }] }));
+    const rich = root.children.find((node) => node.dataset.kind === "summary");
+    const richMd = rich.querySelector(".bubble-md");
+    assert.match(richMd.innerHTML, /<strong>粗体<\/strong>/, "Markdown 必须真的渲染出来");
+  } finally {
+    if (originalMarked === undefined) delete globalThis.marked;
+    else globalThis.marked = originalMarked;
+    if (originalPurify === undefined) delete globalThis.DOMPurify;
+    else globalThis.DOMPurify = originalPurify;
+    fake.restore();
+  }
+});
+
+test("新增9：审批气泡带 diff 卡（approval.diff 是对象时 .bubble-diff 存在）", async () => {
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(
+      snapshot({
+        sessionPending: [
+          {
+            approvalId: "ap-d",
+            round: 1,
+            kind: "edit",
+            path: "app/a.js",
+            why: "要改文件",
+            diff: { added: 1, removed: 0, hunks: [{ op: "add", text: "const a = 1;" }] },
+          },
+        ],
+      }),
+    );
+    const approval = root.children.find((node) => node.dataset.kind === "approval");
+    const diff = approval.querySelector(".bubble-diff");
+    assert.ok(diff, "有 diff 就要有 .bubble-diff 卡");
+    assert.match(diff.textContent, /\+1/, "diff 卡的计数要照实显示");
+    assert.match(diff.textContent, /const a = 1;/, "diff 行要真的画出来");
+    // 已执行步骤的 diff 也走同一条路。
+    bubble.render(
+      snapshot({
+        turns: [
+          {
+            round: 1,
+            question: "",
+            summary: "",
+            streamText: "",
+            steps: [
+              {
+                stepId: "s1",
+                index: 0,
+                kind: "edit",
+                status: "done",
+                editPath: "b.js",
+                diff: { hunks: [{ op: "del", text: "old();" }] },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const step = root.children.find((node) => node.dataset.kind === "step");
+    assert.ok(step.querySelector(".bubble-diff"), "step.diff 也要画成同一张卡");
+    // 没有 diff 就别画空卡。
+    bubble.render(snapshot({ turns: [{ round: 1, question: "q", summary: "", streamText: "", steps: [] }] }));
+    const human = root.children.find((node) => node.dataset.kind === "human");
+    assert.equal(human.querySelector(".bubble-diff"), null);
+  } finally {
+    fake.restore();
+  }
+});
+
+test("新增10：同一份输入两次 render，行数与顺序都不变（key 稳定）", async () => {
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    const input = snapshot({
+      turns: [
+        {
+          round: 1,
+          question: "第一问",
+          summary: "第一结论",
+          streamText: "",
+          steps: [
+            { stepId: "s1", index: 0, kind: "command", status: "done", command: "ls", output: "a" },
+            { stepId: "s2", index: 1, kind: "edit", status: "done", editPath: "a.js", output: "" },
+          ],
+        },
+        { round: 2, question: "第二问", summary: "第二结论", streamText: "", steps: [] },
+      ],
+      sessionPending: [{ approvalId: "ap-1", round: 2, command: "rm x", why: "清理" }],
+    });
+    bubble.render(input);
+    const before = root.children.slice();
+    const countBefore = root.children.length;
+    bubble.render(input);
+    assert.equal(root.children.length, countBefore, "第二次 render 不许增删节点");
+    assert.deepEqual(root.children, before, "节点引用与顺序都不许变");
+    // 顺序：第 1 轮（human / 2 step / summary）→ 第 2 轮（human / summary / approval）。
+    assert.deepEqual(
+      root.children.map((node) => node.dataset.kind),
+      ["human", "step", "step", "summary", "human", "summary", "approval"],
+    );
+  } finally {
+    fake.restore();
+  }
 });

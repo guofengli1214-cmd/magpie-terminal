@@ -76,6 +76,10 @@ function emptySession(overrides = {}) {
     pendingApprovals: [],
     // 正在审阅的步骤（agent.review start 进 / done 出）。
     reviewing: null,
+    // 0.5.0 F3：restoreSession 从磁盘恢复出「status: open」时会话可能还在跑，
+    // 先按「在跑」显示并把这里置 true，等 agent.attach 的回应
+    // （agent.state / TASK_NOT_FOUND）定论。只活在内存里，不落盘。
+    awaitingAttach: false,
     ...overrides,
   };
 }
@@ -109,6 +113,7 @@ function cloneSession(session) {
     turns: session.turns.map(cloneTurn),
     pendingApprovals: session.pendingApprovals.map((item) => ({ ...item })),
     reviewing: session.reviewing ? { ...session.reviewing } : null,
+    awaitingAttach: session.awaitingAttach === true,
   };
 }
 
@@ -160,6 +165,39 @@ export default function createAgentStore() {
     return out;
   }
 
+  /**
+   * 快照里的会话列表（`snapshot.sessions`）。
+   *
+   * 除了服务端那份 list，还要把**本地已经建出来、但服务端列表里还没有**的会话带上
+   * （0.5.0 F3：刷新后 agent.state 会凭空建一条；不放进视图，app.js 就找不到它，
+   * 也就没法判断「要不要补发 agent.attach」）。草稿（draft:）永远不进列表。
+   * awaitingAttach 是本地字段，服务端不会给。
+   */
+  function sessionsView() {
+    const out = list.map((item) => {
+      const local = sessions.get(item.id);
+      return { ...item, awaitingAttach: Boolean(local && local.awaitingAttach === true) };
+    });
+    for (const [key, session] of sessions) {
+      const id = typeof session.id === "string" && session.id.length > 0 ? session.id : null;
+      if (!id || isDraftKey(key) || out.some((item) => item.id === id)) continue;
+      out.push({
+        id,
+        title: session.title,
+        terminalId: session.terminalId,
+        terminalKind: session.terminalKind,
+        shell: session.shell,
+        hostId: session.hostId,
+        hostName: session.hostName,
+        hostAddr: session.hostAddr,
+        messageCount: session.turns.length,
+        status: session.status,
+        awaitingAttach: session.awaitingAttach === true,
+      });
+    }
+    return out;
+  }
+
   function snapshotOf() {
     const session = currentSession();
     const unionApprovals = allApprovals();
@@ -178,7 +216,7 @@ export default function createAgentStore() {
       currentTitle: session ? session.title : "",
       currentTerminalId: session ? session.terminalId : "",
       turns: currentTurns().map(cloneTurn),
-      sessions: list.map((item) => ({ ...item })),
+      sessions: sessionsView(),
       sessionPending: session ? session.pendingApprovals.map((item) => ({ ...item })) : [],
       // TASK-FIX17-J R5：审阅中状态（没在审就是 null）。视图靠它画
       // 「正在审阅这条命令…（最多 60 秒）」那一行。
@@ -296,6 +334,39 @@ export default function createAgentStore() {
 
   function roundOf(value) {
     return Number.isFinite(value) && value > 0 ? value : 1;
+  }
+
+  /**
+   * 帧自带的轮次号（0.5.0 服务端给 agent.text / agent.reasoning / agent.done /
+   * agent.error 四帧都补上了 round）。没有就是 0 —— 调用方回落到 lastTurn，
+   * 老服务端（不带 round）行为一个字不改。
+   */
+  function frameRound(frame) {
+    const value = Number(frame && frame.round);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }
+
+  /**
+   * 按轮次号取那一轮（没有就地建出来）。
+   *
+   * 为什么不能只用 lastTurn：多轮 / 刷新后轮次号会撞号（实测出现过 [3,4,5,4]），
+   * 文本与总结会落到错的轮次里。帧带 round 时一律按 round 落位。
+   * lastTurn 保留给不带 round 的老帧。
+   */
+  function turnForRound(session, round) {
+    const target = roundOf(round);
+    let turn = session.turns.find((item) => item.round === target);
+    if (!turn) {
+      turn = newTurn(session, target, "");
+      session.turns.sort((a, b) => a.round - b.round);
+    }
+    return turn;
+  }
+
+  /** 下一轮轮次号：已有最大 round + 1（trim 掉旧轮次后也不会撞号）。 */
+  function nextRound(session) {
+    const maxRound = session.turns.reduce((max, turn) => Math.max(max, roundOf(turn.round)), 0);
+    return maxRound + 1;
   }
 
   /**
@@ -576,10 +647,14 @@ export default function createAgentStore() {
       // 0.4.0 b10fix 缺陷 1：内存里这个会话**正在跑** → 只合并补齐，绝不按磁盘重建。
       if (isLiveSession(session)) {
         mergeLiveSession(session, messages, diskSteps);
+        // 内存里在跑，不需要等 attach 定论（也不设 awaitingAttach）。
+        session.awaitingAttach = false;
         if (currentSessionId !== key && !currentSessionId) currentSessionId = key;
         notify();
         return true;
       }
+      // 0.5.0 F3：磁盘 status 只有 open|stopped 两种，open = 可能还在跑。
+      const diskRunning = full.status !== "stopped";
       const rounds = new Map();
       for (const message of messages) {
         const round = roundOf(message.round);
@@ -595,13 +670,25 @@ export default function createAgentStore() {
       }
       if (rounds.size > 0) {
         session.turns = [...rounds.entries()].sort((a, b) => a[0] - b[0]).map(([, turn]) => turn);
-        session.status = session.turns.some((turn) => turn.steps.some((step) => step.status === "awaiting"))
-          ? "awaiting"
-          : "done";
+        if (session.turns.some((turn) => turn.steps.some((step) => step.status === "awaiting"))) {
+          session.status = "awaiting";
+        } else if (diskRunning) {
+          // 磁盘 status 是 open（服务端只存 open|stopped）→ 可能还在跑，
+          // 先按「在跑」显示，由 agent.attach 的回应（agent.state / TASK_NOT_FOUND）定论。
+          // 0.5.0 F3：以前这里无条件判 done，整页刷新后正在跑的任务当场变「已完成」。
+          session.status = "running";
+          session.awaitingAttach = true;
+        } else {
+          session.status = "done";
+        }
       } else {
-        session.status = "idle";
+        session.status = diskRunning ? "running" : "idle";
+        if (diskRunning) session.awaitingAttach = true;
       }
-      if (full.status === "stopped") session.status = "stopped";
+      if (full.status === "stopped") {
+        session.status = "stopped";
+        session.awaitingAttach = false;
+      }
       if (currentSessionId !== key && !currentSessionId) currentSessionId = key;
       notify();
       return true;
@@ -625,7 +712,10 @@ export default function createAgentStore() {
       session.taskId = null;
       session.error = null;
       session.status = "running";
-      const round = session.turns.length + 1;
+      // 0.5.0 F3：轮次号用「已有最大值 + 1」，不能用 turns.length + 1 ——
+      // trim 掉旧轮次之后 length 会变小，旧写法会拿一个已经被用过的 round 号去撞车。
+      session.awaitingAttach = false;
+      const round = nextRound(session);
       newTurn(session, round, question);
       notify();
       return { adopted: true, pending: false };
@@ -658,14 +748,22 @@ export default function createAgentStore() {
       clearLocalError(session);
       // 新一轮还没建 turn（例如 restore 后直接追问 / 测试注入的 start）→ 补一个。
       // 判定：没有 turn，或已有 turn 但那一轮已经“收尾”（有总结 或 已被置结束）。
-      const round = Number.isFinite(Number(frame.round)) ? Number(frame.round) : session.turns.length + 1;
+      // 0.5.0 F3：帧带 round 就用它（服务端算出来的真轮次号）；不带时对齐到
+      // 本地已有的 round，都没有才用 max+1。
+      const frameRoundValue = Number.isFinite(Number(frame.round)) ? Number(frame.round) : 0;
+      const round = frameRoundValue > 0 ? frameRoundValue : nextRound(session);
       if (!session.turns.some((turn) => turn.round === round)) {
         const tail = lastTurn(session);
         if (!tail || tail.summary || session.status === "idle" || session.status === "done" || session.status === "stopped") {
           newTurn(session, round, pendingRun && pendingRun.requestId === requestId ? pendingRun.question : "");
+          session.turns.sort((a, b) => a.round - b.round);
         }
       }
       session.status = session.pendingApprovals.length > 0 ? "awaiting" : "running";
+      // 0.5.0 F3：agent.state 先到也算定论（onState 会设它），这里先收尾。
+      // 注意：只有在本帧确实是「服务端确认在跑」时才清；onStart 是 agent.run 的回应，
+      // 刷新后新发起的任务本来就没有待定 attach。
+      session.awaitingAttach = false;
       pendingRun = null;
       notify();
       return { adopted: true, newTask: startingNewTask };
@@ -687,9 +785,21 @@ export default function createAgentStore() {
     onState(frame) {
       if (!frame || typeof frame !== "object") return { adopted: false, reason: "bad-frame" };
       const frameSessionId = pickString(frame.sessionId);
-      const session = frameSessionId && sessions.has(frameSessionId)
+      let session = frameSessionId && sessions.has(frameSessionId)
         ? sessions.get(frameSessionId)
         : currentSession();
+      // 0.5.0 F3：刷新后 sessions 里根本没有这个 id（store 被清空了），但服务端
+      // 确实在跑着这条会话的任务 —— 凭空建一条空会话，否则这帧快照被丢掉，
+      // 界面上「没有在跑的任务」，悬浮球又变回「发送」。
+      // terminalId 留空，等 REST 详情 / focusTerminal 对齐。
+      if (frameSessionId && !sessions.has(frameSessionId)) {
+        session = ensureSession(frameSessionId, {
+          id: frameSessionId,
+          terminalId: "",
+          title: "",
+        });
+        if (!currentSessionId) currentSessionId = frameSessionId;
+      }
       if (!session) return { adopted: false, reason: "no-session" };
       const requestId = pickString(frame.requestId);
       // 本地正在跑另一个任务 → 这份快照不属于我，丢弃（绝不打断本地已有的那一轮）。
@@ -703,7 +813,8 @@ export default function createAgentStore() {
       let turn = lastTurn(session);
       if (!turn || (round > 0 && turn.round !== round && turn.summary)) {
         // 刷新过页面：本地一条都没有 → 补一轮空的，让后续 agent.step 有地方落。
-        turn = newTurn(session, round > 0 ? round : session.turns.length + 1, "");
+        turn = newTurn(session, round > 0 ? round : nextRound(session), "");
+        session.turns.sort((a, b) => a.round - b.round);
       } else if (round > 0 && turn.round !== round && turn.steps.length === 0) {
         // 本地那一轮是空的占位（刷新后补的），对齐到服务端的轮次号。
         turn.round = round;
@@ -718,6 +829,8 @@ export default function createAgentStore() {
       }
       session.status = frame.status === "awaiting" ? "awaiting" : "running";
       session.error = null;
+      // 0.5.0 F3：收到这份快照 = 服务端确认「这个任务还活着」，attach 的疑问解除了。
+      session.awaitingAttach = false;
       const approvals = Array.isArray(frame.pendingApprovals) ? frame.pendingApprovals : [];
       for (const approval of approvals) {
         if (approval && typeof approval === "object") this.onApproval(approval);
@@ -869,13 +982,15 @@ export default function createAgentStore() {
       return false;
     },
 
-    /** agent.text：模型文本增量（AC13，逐字追加到当前轮）。 */
+    /** agent.text：模型文本增量（AC13，逐字追加到帧指定的那一轮）。 */
     onText(frame) {
       const target = targetSessionFor(frame);
       const session = target.session;
       if (!session) return false;
       if (!frameBelongsTo(session, frame)) return false;
-      const turn = lastTurn(session);
+      // 0.5.0 F3：服务端 0.5.0 起 agent.text 带 round，按 round 落位；
+      // 老服务端不带 round 时回落 lastTurn（行为不变）。
+      const turn = frameRound(frame) ? turnForRound(session, frame.round) : lastTurn(session);
       if (!turn) return false;
       const delta = typeof frame.text === "string" ? frame.text : "";
       if (!delta) return false;
@@ -890,7 +1005,8 @@ export default function createAgentStore() {
       const session = target.session;
       if (!session) return false;
       if (!frameBelongsTo(session, frame)) return false;
-      const turn = lastTurn(session);
+      // 0.5.0 F3：同 onText，按 round 落位，不带 round 才回落 lastTurn。
+      const turn = frameRound(frame) ? turnForRound(session, frame.round) : lastTurn(session);
       if (!turn) return false;
       const text = typeof frame.text === "string" ? frame.text : "";
       if (!text) return false;
@@ -912,7 +1028,9 @@ export default function createAgentStore() {
       }
       if (typeof frame.taskId === "string" && frame.taskId.length > 0) session.taskId = frame.taskId;
       const text = frame && typeof frame.text === "string" ? frame.text : "";
-      const turn = lastTurn(session);
+      // 0.5.0 F3：总结写进帧指定的那一轮（多轮 / 刷新后轮次号撞号时，
+      // 以前一律写最后一轮会让总结落到错的轮次里）。不带 round 才回落 lastTurn。
+      const turn = frameRound(frame) ? turnForRound(session, frame.round) : lastTurn(session);
       if (turn) turn.summary = text || turn.streamText;
       session.pendingApprovals = [];
       // 审阅中状态也要收尾（否则连接异常时那行「正在审阅…」会永久留着）。
@@ -920,6 +1038,7 @@ export default function createAgentStore() {
       closeOpenSteps(session);
       session.error = null;
       session.status = frame && frame.stopped === true ? "stopped" : "done";
+      session.awaitingAttach = false;
       pendingRun = null;
       notify();
       return true;
@@ -955,6 +1074,7 @@ export default function createAgentStore() {
       session.pendingApprovals = [];
       session.reviewing = null;
       session.status = "error";
+      session.awaitingAttach = false;
       pendingRun = null;
       notify();
       return { applied: true, reason: "ok" };
@@ -984,6 +1104,7 @@ export default function createAgentStore() {
       pendingRun = null;
       if (session.status === "running" || session.status === "awaiting") {
         session.status = "stopped";
+        session.awaitingAttach = false;
         notify();
       }
     },
@@ -1026,6 +1147,35 @@ export default function createAgentStore() {
       const session = sessions.get(id);
       if (session) session.title = title;
       list = list.map((item) => (item.id === id ? { ...item, title } : item));
+      notify();
+      return true;
+    },
+
+    /**
+     * agent.attach 的结果回来了：确认服务端到底有没有在跑。
+     * - "alive"：agent.state 已先到，onState 会把 status 定成 running/awaiting
+     * - "gone"：服务端回 TASK_NOT_FOUND → 磁盘那条 open 是残留，收尾成 done
+     */
+    applyAttachResult(sessionId, kind) {
+      const key = typeof sessionId === "string" ? sessionId : currentSessionId;
+      const session = key ? sessions.get(key) : null;
+      if (!session) return false;
+      if (kind === "gone") {
+        session.awaitingAttach = false;
+        if (session.status === "running" || session.status === "awaiting") {
+          // 服务端说没有在跑的任务 → 磁盘那条 open 是残留（进程重启 / 早就跑完了）。
+          closeOpenSteps(session);
+          session.pendingApprovals = [];
+          session.reviewing = null;
+          session.status = "done";
+          notify();
+          return true;
+        }
+        // 已经是 done/idle/stopped → 只清标记
+        notify();
+        return false;
+      }
+      session.awaitingAttach = false;
       notify();
       return true;
     },

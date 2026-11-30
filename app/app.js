@@ -52,6 +52,16 @@ const resumePendingIds = new Set();
 // 重连时已发过 agent.attach、还在等 agent.state 的 AI 会话 id（0.4.0 需求 6：
 // AI 任务与 socket 解耦，重连后要把在跑任务的输出流接管回来，别重复发）。
 const resumePendingAgentAttach = new Set();
+// 0.5.0 F3：刚发出去的 attach 还没被回应（服务端的 TASK_NOT_FOUND 帧不带 aiSessionId，
+// 只能按 FIFO 认领）。每个 id 一个超时定时器，超时按 "gone" 收尾。
+const pendingAttachIds = new Set();
+const aiAttachWait = new Map();
+// 0.5.0 F3：最近一次已落盘的 AI 会话 id。整页刷新后 store 是空的，
+// currentServerSessionId() 一定是 null —— 续接只能靠这个记在 localStorage 里的 id。
+const AI_LAST_SESSION_KEY = "magpie.term.aiLastSession";
+// 等 attach 回应的最长时间：超过就按「服务端没有这个任务」收尾（服务端 attach 是同步的，
+// 6 秒还没回应只能说明它掉线了 / 根本没收到）。
+const AI_ATTACH_WAIT_MS = 6000;
 let aiDrawer = null;
 let toastStack = null;
 let settingsPanel = null;
@@ -508,16 +518,29 @@ function dispatchFrame(frame) {
       // 它不是新一轮任务，只是「手上这个任务还在跑」的事实，所以走 store 的续接方法，
       // 不许当成 agent.start（那会凭空开一轮）。
       if (aiDrawer) aiDrawer.notifyAgentFrame();
-      const aiSessionId = frame && typeof frame.sessionId === "string" ? frame.sessionId : "";
-      if (aiSessionId) resumePendingAgentAttach.delete(aiSessionId);
+      // 0.5.0 F3：这帧现在可能带 sessionId（带 round 的那一版），用它对 attach 的 key。
+      const aiSessionId =
+        frame && typeof frame.sessionId === "string" && frame.sessionId
+          ? frame.sessionId
+          : frame && typeof frame.aiSessionId === "string"
+            ? frame.aiSessionId
+            : "";
+      if (aiSessionId) {
+        // 服务端确认「这个任务还活着」→ 三处登记一起清（重发会把同一个任务接两次）。
+        settleAgentAttach(aiSessionId);
+        rememberAiSession(aiSessionId);
+      }
       if (typeof frame.requestId === "string" && frame.requestId) clearPendingAgentRequest(frame);
       agentStore.onState(frame);
+      refreshAgentBubbles();
       return;
     }
     case "agent.start": {
       if (aiDrawer) aiDrawer.notifyAgentFrame();
       clearPendingAgentRequest(frame);
       agentStore.onStart(frame);
+      // 0.5.0 F3：会话真正落盘了（拿到真实 id）→ 记住它，刷新后靠它补发 attach。
+      if (frame && typeof frame.sessionId === "string" && frame.sessionId) rememberAiSession(frame.sessionId);
       // 新一轮拿到真实 service 会话 id 后，刷新会话列表（标题/条数）。
       void refreshAiSessions();
       return;
@@ -557,6 +580,9 @@ function dispatchFrame(frame) {
     case "agent.done": {
       if (aiDrawer) aiDrawer.notifyAgentFrame();
       clearPendingAgentRequest(frame);
+      // 0.5.0 F3：done 帧也可能带 sessionId（0.5.0 起四帧都带 round，sessionId 随之带上）。
+      // 落盘过了，记下来供下次刷新补发 attach。
+      if (frame && typeof frame.sessionId === "string" && frame.sessionId) rememberAiSession(frame.sessionId);
       agentStore.onDone(frame);
       void refreshAiSessions();
       return;
@@ -565,6 +591,16 @@ function dispatchFrame(frame) {
       // 0.4.0 需求 6：agent.attach 撞上「任务已经跑完了」是正常情况（重连与收尾的赛跑），
       // 服务端用 requestId:"" 标记它不是任何一个 agent.run 的失败 —— 静默丢弃。
       if (frame && frame.code === "TASK_NOT_FOUND" && !frame.requestId) {
+        // 0.5.0 F3：但服务端的 TASK_NOT_FOUND 帧**不带 aiSessionId**（ws.mjs 只带
+        // requestId:""、taskId:""），所以只能按 FIFO 认领一条刚发出去的 attach：
+        // 有就把它当「服务端没有在跑的任务」收尾成 done，然后静默 return；
+        // 没发过 attach（集合空）就维持旧行为。
+        const [claimed] = pendingAttachIds;
+        if (claimed) {
+          settleAgentAttach(claimed);
+          agentStore.applyAttachResult(claimed, "gone");
+          refreshAgentBubbles();
+        }
         return;
       }
       if (aiDrawer) aiDrawer.notifyAgentFrame();
@@ -621,12 +657,11 @@ function handleWsStatus(status) {
     }
 
     // 0.4.0 需求 6：AI 任务与 socket 解耦（服务端 F2），重连后要把输出流接管回来。
-    // 只认**当前会话**的已落盘 id：草稿（draft:）服务端不认识，别发。
-    const aiSessionId = agentStore.currentServerSessionId();
-    if (aiSessionId && !resumePendingAgentAttach.has(aiSessionId)) {
-      resumePendingAgentAttach.add(aiSessionId);
-      const sent = wsClient.send({ type: "agent.attach", aiSessionId });
-      if (!sent) resumePendingAgentAttach.delete(aiSessionId);
+    // 0.5.0 F3：候选集从一个变成两个 —— 当前会话的已落盘 id，加上「上次落盘的会话 id」
+    // （整页刷新后 store 是空的，前者必为 null，只靠它永远接不回来）。
+    // 草稿（draft:）服务端不认识，由 sendAgentAttach 里过滤。
+    for (const candidate of [agentStore.currentServerSessionId(), recallAiSession()]) {
+      if (candidate) sendAgentAttach(candidate);
     }
     return;
   }
@@ -639,6 +674,9 @@ function handleWsStatus(status) {
   // 断线：清掉 pending 标记，下次 open 时重新 attach。
   resumePendingIds.clear();
   resumePendingAgentAttach.clear();
+  pendingAttachIds.clear();
+  for (const timeoutId of aiAttachWait.values()) clearTimeout(timeoutId);
+  aiAttachWait.clear();
   store.setConnection("closed");
 }
 
@@ -783,10 +821,89 @@ function focusTerminalSession() {
   agentStore.focusTerminal(meta.id, meta);
   // 已落的会话要把时间线拉回来（刷新后 / 切回标签）。
   const bound = agentStore.getSnapshot().sessions.find((item) => item.terminalId === meta.id);
-  if (bound) void restoreSessionIfNeeded(bound.id);
+  if (bound) {
+    // 0.5.0 F3：这条已落盘 → 记住它，整页刷新后 open 时靠它补发 agent.attach。
+    rememberAiSession(bound.id);
+    void restoreSessionIfNeeded(bound.id);
+  }
 }
 
 const restoredSessionIds = new Set();
+
+/**
+ * 0.5.0 F3：记住最近一次已落盘的 AI 会话 id。
+ *
+ * 整页刷新后 agentStore 是空的（一个会话都没有），`currentServerSessionId()` 必为 null，
+ * 靠 store 根本发不出 agent.attach。刷新的那一刻用户很可能正有一个任务在跑，
+ * 所以要把这个 id 放到 localStorage 里，下次 open 时补发 attach。
+ */
+function rememberAiSession(sessionId) {
+  if (typeof sessionId !== "string" || sessionId.length === 0) return;
+  try {
+    window.localStorage.setItem(AI_LAST_SESSION_KEY, sessionId);
+  } catch {
+    // 沙箱里可能被拒（无痕 / 存储被禁用）：记不住就算了，不许因此报错。
+  }
+}
+
+/** 读回 rememberAiSession 记下的 id（没有就是 null）。 */
+function recallAiSession() {
+  try {
+    const value = window.localStorage.getItem(AI_LAST_SESSION_KEY);
+    return typeof value === "string" && value.length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `agent.attach` 的**唯一**发送点（0.5.0 F3）：open 分支与 restoreSessionIfNeeded 共用，
+ * 三处登记（resumePendingAgentAttach / pendingAttachIds / aiAttachWait）必须一起做，
+ * 否则「已发过」与「等回应」会各说各话。
+ *
+ * 返回 true = 真发出去了；false = 没发（草稿 / 已发过 / ws 没连上）。
+ */
+function sendAgentAttach(aiSessionId) {
+  const id = typeof aiSessionId === "string" ? aiSessionId : "";
+  // 草稿（draft:）在服务端不存在；已发过的不重发。
+  if (!id || id.startsWith("draft:")) return false;
+  if (resumePendingAgentAttach.has(id)) return false;
+  resumePendingAgentAttach.add(id);
+  pendingAttachIds.add(id);
+  const previous = aiAttachWait.get(id);
+  if (previous) clearTimeout(previous);
+  const sent = wsClient.send({ type: "agent.attach", aiSessionId: id });
+  if (!sent) {
+    resumePendingAgentAttach.delete(id);
+    pendingAttachIds.delete(id);
+    return false;
+  }
+  // 服务端 attach 是同步回帧的；超时还没回应 = 这条「磁盘 open」是残留，
+  // 按 gone 收尾（否则界面永远停在「在跑」）。
+  aiAttachWait.set(
+    id,
+    setTimeout(() => {
+      aiAttachWait.delete(id);
+      pendingAttachIds.delete(id);
+      resumePendingAgentAttach.delete(id);
+      agentStore.applyAttachResult(id, "gone");
+      refreshAgentBubbles();
+    }, AI_ATTACH_WAIT_MS),
+  );
+  return true;
+}
+
+/** 收到回应（agent.state / TASK_NOT_FOUND）：把三处登记都清干净。 */
+function settleAgentAttach(aiSessionId) {
+  const id = typeof aiSessionId === "string" ? aiSessionId : "";
+  if (!id) return false;
+  const timeoutId = aiAttachWait.get(id);
+  if (timeoutId) clearTimeout(timeoutId);
+  aiAttachWait.delete(id);
+  pendingAttachIds.delete(id);
+  resumePendingAgentAttach.delete(id);
+  return true;
+}
 
 async function restoreSessionIfNeeded(sessionId) {
   if (!sessionId || restoredSessionIds.has(sessionId)) return;
@@ -797,6 +914,12 @@ async function restoreSessionIfNeeded(sessionId) {
     return;
   }
   agentStore.restoreSession(sessionId, result.data);
+  rememberAiSession(sessionId);
+  // 0.5.0 F3：磁盘 status 是 open → restoreSession 先按「在跑」显示并置 awaitingAttach，
+  // 这里补发 attach 让服务端定论（agent.state 接管 / TASK_NOT_FOUND 收尾）。
+  const snap = agentStore.getSnapshot();
+  const bound = snap.sessions.find((item) => item.id === sessionId);
+  if (bound && bound.awaitingAttach === true) sendAgentAttach(sessionId);
 }
 
 /** 只清掉「这一帧对应的」待确认 requestId，别把刚发出去的那次请求抹了。 */
@@ -1724,7 +1847,25 @@ function init() {
         const r = root.getBoundingClientRect();
         const m = main.getBoundingClientRect();
         const cs = getComputedStyle(root);
-        return { visible: root.dataset.visible, width: r.width, mainWidth: m.width, right: r.right, bottom: r.bottom, mainBottom: m.bottom, display: cs.display };
+        // 0.5.0：气泡重写的验收探针。收起态只给「类型」，悬停才有正文，
+        // 所以这里要能看到头高、正文有没有露出来、整列有没有过渡、以及滚动位置。
+        const heads = [...root.querySelectorAll(".bubble-head")].slice(0, 3);
+        const bodies = [...root.querySelectorAll(".bubble-body")].slice(0, 3);
+        return {
+          visible: root.dataset.visible,
+          width: r.width,
+          mainWidth: m.width,
+          right: r.right,
+          bottom: r.bottom,
+          mainBottom: m.bottom,
+          display: cs.display,
+          bubbleCount: root.children.length,
+          headHeights: heads.map((node) => node.offsetHeight),
+          bodyVisible: bodies.map((node) => getComputedStyle(node).display !== "none"),
+          hasTransition: cs.transitionDuration,
+          scrollTop: root.scrollTop,
+          scrollHeight: root.scrollHeight,
+        };
       },
     },
   });

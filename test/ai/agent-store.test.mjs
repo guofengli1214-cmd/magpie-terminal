@@ -703,8 +703,17 @@ test("缺陷1：没在跑的会话仍然整条重建（并把 why / exitCode / d
     ],
   });
   const snapshot = store.getSnapshot();
-  // 内存里是空的（第一次恢复）→ 走整条重建，status 按磁盘算。
-  assert.equal(snapshot.status, "done", "没在跑的会话按磁盘整条重建（与以前一致）");
+  // 内存里是空的（第一次恢复）→ 走整条重建。
+  //
+  // 0.5.0 F3 推翻了这里的旧断言：
+  //   原：assert.equal(snapshot.status, "done", "没在跑的会话按磁盘整条重建（与以前一致）");
+  //   现：磁盘 status 是 "open"（服务端只存 open|stopped）→ 可能还在跑，先按 running
+  //       显示并置 awaitingAttach，等 agent.attach 的回应（agent.state / TASK_NOT_FOUND）定论。
+  //   理由：旧写法在**整页刷新**后必判 done（内存空 → isLiveSession 恒假），
+  //       用户实测「正在跑的 AI 任务被显示成已完成」。这里载荷是 status:"open"，
+  //       正是那个 bug 的现场。整条重建（轮次/步骤/why/exitCode/durationMs）本身不变。
+  assert.equal(snapshot.status, "running", "磁盘 open → 可能还在跑，先按在跑显示（由 attach 回应定论）");
+  assert.equal(snapshot.sessions.find((item) => item.id === "S4").awaitingAttach, true, "要标记「等 attach 回应」");
   assert.equal(snapshot.steps.length, 1);
   assert.equal(snapshot.steps[0].why, "看根分区占用", "缺陷2：why 要从磁盘读回来，不许写死空串");
   assert.equal(snapshot.steps[0].exitCode, 0, "缺陷2：exitCode 要读磁盘值");
