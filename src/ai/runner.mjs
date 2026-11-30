@@ -35,6 +35,7 @@ export const DEFAULT_TIMEOUT_MS = 600000;
  *     1 秒静默会把它们误判成「进入了交互模式」，直接切断输出、exitCode=null。
  *   - 输出中途停顿 1 秒也很常见（测试框架/包管理器的进度打印都有 1–2 秒空窗）。
  * 总超时（DEFAULT_TIMEOUT_MS = 10 分钟）不放宽，它是兜底。
+ * 注意（0.5.0）：这两个倍数只在 quietPolicy === "settle" 的兼容分支里生效；默认策略不按静默判死。
  */
 export const DEFAULT_QUIET_FACTOR = 3;
 
@@ -53,6 +54,7 @@ export const DEFAULT_QUIET_FACTOR = 3;
  *
  * 卡住 / 等输入的命令仍然会很快给结论（默认配置下：3s → 6s → 12s → 16s 封顶），
  * 且总超时 10 分钟是硬兜底——静默上限远小于总超时，不会被静默放宽掩盖。
+ * 注意（0.5.0）：这两个倍数只在 quietPolicy === "settle" 的兼容分支里生效；默认策略不按静默判死。
  */
 export const DEFAULT_QUIET_MAX_FACTOR = 16;
 
@@ -456,6 +458,17 @@ export function createCommandRunner(opts = {}) {
   const defaultMinWaitMs = Number.isFinite(opts.minWaitMs) ? opts.minWaitMs : DEFAULT_MIN_WAIT_MS;
   const defaultMaxQuietMs = Number.isFinite(opts.maxQuietMs) ? opts.maxQuietMs : null;
   const defaultTailGraceMs = Number.isFinite(opts.tailGraceMs) ? opts.tailGraceMs : DEFAULT_TAIL_GRACE_MS;
+  // 0.5.0 需求 6 第三根因：静默到底要不要判「命令已经结束」。
+  //
+  //   "wait"（默认）：不判。命令没输出就继续等，直到它自己打出结束标记，
+  //                   或者撞上总超时（默认 10 分钟，模型可申请到 30 分钟）。
+  //                   为什么默认改成这个：AI 跑 `ping -n 40`（40 秒零输出）时，
+  //                   静默上限（timeoutMs/4 = 30 秒）先到，命令被 settle 成
+  //                   exitCode=null + EXEC_QUIET，agent 记成 failed，模型于是
+  //                   换写法重试 —— 用户看到的就是「长任务半路断了」。
+  //   "settle"（兼容开关）：旧行为，静默爬到天花板就判 EXEC_QUIET。
+  //                   只有单测和排障显式传它；生产调用点（ws.mjs）不传 → "wait"。
+  const quietPolicy = opts.quietPolicy === "settle" ? "settle" : "wait";
   const defaultProbeTimeoutMs = Number.isFinite(opts.probeTimeoutMs) ? opts.probeTimeoutMs : DEFAULT_PROBE_TIMEOUT_MS;
 
   /** sessionId -> "local" | "remote" | null（由 ws.mjs 注入） */
@@ -791,6 +804,10 @@ export function createCommandRunner(opts = {}) {
       // 这样既不切断慢启动命令（`sleep 5; echo late` 第一条输出在 5s），也不切断
       // 长空窗命令（真 PTY 实测 `node --test` 的输出间隔最长 9031ms），
       // 而真正卡住 / 等输入的命令按默认配置 16 秒内给结论，总超时 10 分钟仍是硬兜底。
+      //
+      // 注意（0.5.0 需求 6）：上面这套「静默到天花板判死」只属于 quietPolicy === "settle"
+      // 的兼容分支；默认策略（"wait"）下 quietThreshold 只用来算「多久看一次」，
+      // 静默本身不再判死，命令一直等到结束标记或总超时。
       let quietThreshold = quiet;
       // 看到结束标记后的小宽限（修复 3）：让真实结束标记有机会追上伪造的那一条。
       let tailTimer = null;
@@ -801,6 +818,18 @@ export function createCommandRunner(opts = {}) {
         settle(split.output, split.exitCode, {});
       };
 
+      // 静默观察（0.5.0 需求 6 第三根因）。
+      //
+      // 默认策略下这里**不结束命令**，只做两件事：
+      //   ① 每 30 秒记一条 COMMAND_IDLE_LONG 日志（排障时能看出「它还在跑，只是没输出」）；
+      //   ② 重新挂一个粗粒度定时器继续观察。
+      // 真正结束只有两条路：看到 endMark(exitCode)，或总超时（EXEC_TIMEOUT）。
+      //
+      // 为什么要顺手修掉「热循环」：旧实现里 `split.found === false`（连 startMark 都没出现）
+      // 时，重挂间隔算成 `Math.max(20, quietThreshold - idle)` = 20ms，会一直 20ms 空转；
+      // 旧的 16 秒天花板把这个空转盖住了，改成不限静默之后它会一直转到总超时。
+      let idleLoggedAt = 0;
+
       const checkQuiet = () => {
         if (finished) return;
         const elapsed = Date.now() - startedAt;
@@ -810,19 +839,37 @@ export function createCommandRunner(opts = {}) {
         // 且必须有 startMark（否则连通都没通，交给总超时兜底）。
         const split = splitBuffer(buffer, startMark, endMark);
         if (elapsed >= minWait && idle >= quietThreshold && split.found) {
-          if (quietThreshold < quietCap) {
-            // 到点但没看到结束标记：升一档再等，不立刻判死（修复 1）。
-            quietThreshold = Math.min(quietCap, quietThreshold * 2);
-            quietTimer = setTimeout(checkQuiet, Math.max(20, quietThreshold - idle));
-            if (quietTimer && typeof quietTimer.unref === "function") quietTimer.unref();
+          if (quietPolicy === "settle") {
+            if (quietThreshold < quietCap) {
+              // 到点但没看到结束标记：升一档再等，不立刻判死（修复 1）。
+              quietThreshold = Math.min(quietCap, quietThreshold * 2);
+              quietTimer = setTimeout(checkQuiet, Math.max(20, quietThreshold - idle));
+              if (quietTimer && typeof quietTimer.unref === "function") quietTimer.unref();
+              return;
+            }
+            settle(split.output, null, { userText: USER_TEXT_QUIET, code: "EXEC_QUIET" });
             return;
           }
-          settle(split.output, null, { userText: USER_TEXT_QUIET, code: "EXEC_QUIET" });
+          if (idleLoggedAt === 0 || idle - idleLoggedAt >= 30000) {
+            idleLoggedAt = idle;
+            log({
+              level: "info",
+              code: "COMMAND_IDLE_LONG",
+              msg: "command still running without output",
+              sessionId,
+              idleMs: idle,
+              durationMs: elapsed,
+            });
+          }
+          quietTimer = setTimeout(checkQuiet, 30000);
+          if (quietTimer && typeof quietTimer.unref === "function") quietTimer.unref();
           return;
         }
         if (!finished) {
-          quietTimer = setTimeout(checkQuiet, Math.max(20, quietThreshold - idle));
-          if (quietTimer && typeof quietTimer.unref === 'function') quietTimer.unref();
+          // startMark 还没出现时用粗粒度重挂，别 20ms 空转。
+          const next = split.found ? Math.max(20, quietThreshold - idle) : Math.max(200, Math.min(quietThreshold, 1000));
+          quietTimer = setTimeout(checkQuiet, next);
+          if (quietTimer && typeof quietTimer.unref === "function") quietTimer.unref();
         }
       };
 

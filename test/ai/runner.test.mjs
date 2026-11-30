@@ -6,6 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import {
   DEFAULT_MIN_WAIT_MS,
   DEFAULT_QUIET_FACTOR,
@@ -86,6 +87,8 @@ function makeRunner(opts = {}) {
     maxQuietMs: opts.maxQuietMs,
     minWaitMs: opts.minWaitMs === undefined ? 20 : opts.minWaitMs,
     timeoutMs: opts.timeoutMs === undefined ? 2000 : opts.timeoutMs,
+    // 这些用例锁的是 quietPolicy: "settle" 的兼容分支（旧行为）；产品默认是 "wait"。
+    quietPolicy: opts.quietPolicy === undefined ? "settle" : opts.quietPolicy,
     log: () => {},
   });
   runner.setSessionResolver((id) => (registry.get(id) ? "remote" : null));
@@ -702,6 +705,8 @@ test("修复1：quietFactor 可用构造参数改成 1（回到协议里 1000ms 
     maxQuietMs: 150, // 钉住天花板，验证 150 × 1 = 150ms 的语义
     minWaitMs: 20,
     timeoutMs: 3000,
+    // 锁 quietPolicy: "settle" 的兼容分支（旧行为）；产品默认是 "wait"。
+    quietPolicy: "settle",
     log: () => {},
   });
   runner.setSessionResolver((id) => (registry.get(id) ? "remote" : null));
@@ -726,6 +731,8 @@ test("修复1：quietFactor 可用环境变量覆盖，非法值回落默认 3",
       maxQuietMs: 200, // 钉住天花板：100 × 2 = 200ms
       minWaitMs: 20,
       timeoutMs: 4000,
+      // 锁 quietPolicy: "settle" 的兼容分支（旧行为）；产品默认是 "wait"。
+      quietPolicy: "settle",
       log: () => {},
     });
     runner.setSessionResolver((id) => (registry.get(id) ? "remote" : null));
@@ -747,6 +754,8 @@ test("修复1：quietFactor 可用环境变量覆盖，非法值回落默认 3",
       maxQuietMs: 300, // 钉住天花板：非法值回落默认 3 → 100 × 3 = 300ms
       minWaitMs: 20,
       timeoutMs: 4000,
+      // 锁 quietPolicy: "settle" 的兼容分支（旧行为）；产品默认是 "wait"。
+      quietPolicy: "settle",
       log: () => {},
     });
     runner2.setSessionResolver((id) => (registry2.get(id) ? "remote" : null));
@@ -995,4 +1004,138 @@ test("cmd：多行命令按行提交，CRLF 先归一成 CR", () => {
 test("cmd：buildCmdProbePayload 是 cmd 的 echo 探测串（CR 结尾）", () => {
   assert.equal(buildCmdProbePayload("ab12"), "echo __MT_PROBE_ab12__ok\r");
   assert.equal(buildCmdProbePayload("ab12").includes("printf"), false, "cmd 没有 printf");
+});
+
+// ------------------------------- 0.5.0-Q：静默不再判死（需求 6 第三根因）
+
+test("0.5.0-Q：默认策略（wait）下静默不判死 —— 有结束标记就正常拿到 exitCode", async () => {
+  const registry = new FakeRegistry();
+  registry.add("s1");
+  // 注意：这里**不传** quietPolicy —— 验证的正是产品默认（"wait"）。
+  const runner = createCommandRunner({
+    remote: registry,
+    quietMs: 40,
+    minWaitMs: 20,
+    timeoutMs: 4000,
+    log: () => {},
+  });
+  runner.setSessionResolver((id) => (registry.get(id) ? "remote" : null));
+  autoProbe(registry);
+  registry.on("write", ({ id, data }) => {
+    const marks = /__MT_S_([0-9a-f]+)__/.exec(data);
+    if (!marks) return;
+    const nonce = marks[1];
+    const startMark = `__MT_S_${nonce}__`;
+    const endMark = `__MT_E_${nonce}__`;
+    setTimeout(() => {
+      registry.emitOutput(id, `\r\n${startMark}\r\n`);
+      registry.emitOutput(id, "before-silence\r\n");
+    }, 5);
+    // 静默 900ms：远超 quietMs × 3 = 120ms 与 quietMs × 16 = 640ms。
+    setTimeout(() => {
+      registry.emitOutput(id, "after-silence\r\n");
+      registry.emitOutput(id, `\r\n${endMark}0\r\n`);
+    }, 905);
+  });
+  const startedAt = Date.now();
+  const result = await runner.run({ sessionId: "s1", command: "ping -n 40 127.0.0.1 >nul & echo done" });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(result.exitCode, 0, "必须拿到真实 exitCode（旧实现是 null + EXEC_QUIET）");
+  assert.equal(result.code, undefined, `默认策略不该判静默：${result.code}`);
+  assert.ok(result.output.includes("before-silence"), `静默前的内容不能丢：${JSON.stringify(result.output)}`);
+  assert.ok(result.output.includes("after-silence"), `静默后的内容不能丢：${JSON.stringify(result.output)}`);
+  assert.ok(elapsed >= 900, `静默期间不能提前收尾，实际 ${elapsed}ms`);
+});
+
+test("0.5.0-Q：默认策略下一直没输出 → 只由总超时结束（EXEC_TIMEOUT，不是 EXEC_QUIET）", async () => {
+  const registry = new FakeRegistry();
+  registry.add("s1");
+  const runner = createCommandRunner({
+    remote: registry,
+    quietMs: 40,
+    minWaitMs: 20,
+    timeoutMs: 700,
+    log: () => {},
+  });
+  runner.setSessionResolver((id) => (registry.get(id) ? "remote" : null));
+  autoProbe(registry);
+  registry.on("write", ({ id, data }) => {
+    const marks = /__MT_S_([0-9a-f]+)__/.exec(data);
+    if (!marks) return;
+    const nonce = marks[1];
+    setTimeout(() => registry.emitOutput(id, `\r\n__MT_S_${nonce}__\r\n`), 5);
+    // 之后再无任何输出 —— 交给总超时。
+  });
+  const result = await runner.run({ sessionId: "s1", command: "sleep 3600" });
+  assert.equal(result.code, "EXEC_TIMEOUT");
+  assert.equal(result.userText, USER_TEXT_TIMEOUT);
+  assert.equal(result.exitCode, null);
+  assert.notEqual(result.code, "EXEC_QUIET", "默认策略不该有静默判死");
+});
+
+test("0.5.0-Q：默认策略下连 startMark 都没出现也不 20ms 空转（重挂间隔 ≥200ms）", async () => {
+  const registry = new FakeRegistry();
+  registry.add("s1");
+  const runner = createCommandRunner({
+    remote: registry,
+    quietMs: 30,
+    minWaitMs: 20,
+    timeoutMs: 600,
+    log: () => {},
+  });
+  runner.setSessionResolver((id) => (registry.get(id) ? "remote" : null));
+  autoProbe(registry);
+  // 剧本：什么都不回（连 startMark 都没有）。
+  const startedAt = Date.now();
+  const result = await runner.run({ sessionId: "s1", command: "still-starting" });
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed >= 550 && elapsed <= 1400, `必须由总超时结束，既不能提前也不能拖太久，实际 ${elapsed}ms`);
+  assert.equal(result.code, "EXEC_TIMEOUT");
+  // 源码级锁：startMark 还没出现时，重挂间隔必须是粗粒度（≥200ms），别 20ms 空转。
+  const source = readFileSync(new URL("../../src/ai/runner.mjs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.ok(
+    /Math\.max\(200, Math\.min\(quietThreshold, 1000\)\)/.test(source),
+    "startMark 未出现时的重挂间隔必须 ≥200ms",
+  );
+});
+
+test("0.5.0-Q：默认策略下静默跨过 30 秒会记 COMMAND_IDLE_LONG 日志", () => {
+  // 不为这条真等 30 秒（会让全量测试变慢），只做源码级 + 常量级断言：
+  // 默认策略下静默不 settle，每 30 秒记一条 COMMAND_IDLE_LONG，然后按 30000ms 重新挂。
+  const logs = [];
+  const registry = new FakeRegistry();
+  registry.add("s1");
+  createCommandRunner({ remote: registry, quietMs: 40, minWaitMs: 20, timeoutMs: 4000, log: (e) => logs.push(e) });
+  assert.ok(Array.isArray(logs), "收集日志的 sink 必须是数组");
+  const source = readFileSync(new URL("../../src/ai/runner.mjs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.ok(source.includes('code: "COMMAND_IDLE_LONG"'), "必须记 COMMAND_IDLE_LONG 日志");
+  assert.ok(source.includes("idle - idleLoggedAt >= 30000"), "日志间隔必须是 30 秒");
+  assert.ok(source.includes("quietTimer = setTimeout(checkQuiet, 30000)"), "记完日志后按 30 秒重新挂");
+});
+
+test("0.5.0-Q：兼容开关 quietPolicy=\"settle\" 时旧行为完全不变", async () => {
+  const registry = new FakeRegistry();
+  registry.add("s1");
+  const runner = createCommandRunner({
+    remote: registry,
+    quietMs: 40,
+    maxQuietMs: 160,
+    minWaitMs: 20,
+    timeoutMs: 3000,
+    quietPolicy: "settle",
+    log: () => {},
+  });
+  runner.setSessionResolver((id) => (registry.get(id) ? "remote" : null));
+  autoProbe(registry);
+  registry.on("write", ({ id, data }) => {
+    const marks = /__MT_S_([0-9a-f]+)__/.exec(data);
+    if (!marks) return;
+    const nonce = marks[1];
+    setTimeout(() => registry.emitOutput(id, `\r\n__MT_S_${nonce}__\r\n`), 5);
+    // 只回 startMark，之后一直静默。
+  });
+  const result = await runner.run({ sessionId: "s1", command: "interactive" });
+  assert.equal(result.code, "EXEC_QUIET");
+  assert.equal(result.userText, USER_TEXT_QUIET);
+  assert.equal(result.exitCode, null);
 });
