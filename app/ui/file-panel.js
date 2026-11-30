@@ -1659,7 +1659,12 @@ export default function createFilePanel(elements) {
           size: Number.isFinite(data.bytes) ? data.bytes : undefined,
         };
       }
-      if (data.code === "NO_DOWNLOAD_DIR") return null;
+      if (data.code === "NO_DOWNLOAD_DIR") {
+        // 0.5.0：不再静默回落 —— 用户得知道「保存到目录」这条路没走通、
+        // 文件其实进了浏览器下载目录，否则会以为它已经躺在想要的目录里。
+        if (!opts.quiet) onNotice("本机还没有可用的下载目录，请在设置里填一个。", "warn");
+        return null;
+      }
       const userText = data.userText || "保存失败。";
       if (!opts.quiet) onNotice(userText, "error");
       return { ok: false, code: data.code || "SAVE_FAILED", userText };
@@ -1700,7 +1705,10 @@ export default function createFilePanel(elements) {
       anchor.click();
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
-      if (!opts.quiet) onNotice(`已下载 ${entry.name}（${formatSize(blob.size)}）`, "ok");
+      if (!opts.quiet) onNotice(`已下载 ${entry.name}（${formatSize(blob.size)}），在浏览器默认下载目录`, "ok");
+      // 0.5.0：兜底下载没有「可定位的具体文件」→ 清掉落点，
+      // 这样 revealSaved() 会走「打开下载目录本身」那条分支。
+      clearSavedHint();
       return { ok: true, mode: "browser", size: blob.size };
     } catch (err) {
       const userText = `下载失败：${err && err.message ? err.message : "网络错误"}`;
@@ -1724,25 +1732,45 @@ export default function createFilePanel(elements) {
     if (savedHintPath) savedHintPath.textContent = `已保存到 ${savedPath}`;
   }
 
-  /** 调 `/api/fs/reveal`；失败只提示，不影响文件已经落盘这件事。 */
+  /** 放弃「定位到某个具体文件」的记忆（浏览器兜底下载之后 / 换目录时）。 */
+  function clearSavedHint() {
+    lastSavedPath = null;
+    if (savedHint) savedHint.hidden = true;
+  }
+
+  /**
+   * 「打开所在文件夹」——永远可用（0.5.0）。
+   *
+   * 有具体落点 → 让文件管理器定位到那个文件；
+   * 没有（没下载过 / 刷新过页面 / 刚走浏览器兜底下载）→ 打开下载目录本身。
+   * 以前没落点时只弹一句提示，用户以为按钮坏了。
+   */
   async function revealSaved() {
     const targetPath = lastSavedPath;
-    if (!targetPath) {
-      // 0.4.0 E3：刷新过页面 / 这次会话里没下载过 → lastSavedPath 是 null。
-      // 以前这里静默 return，用户点了完全没反应；现在说清楚为什么。
-      onNotice("这次会话里还没下载过文件，先把一个文件下载下来再点这里。", "warn");
+    if (targetPath) {
+      if (!api || typeof api.revealPath !== "function") {
+        onNotice("这个版本的本地服务不支持打开文件夹。", "warn");
+        return;
+      }
+      const result = await api.revealPath(targetPath);
+      if (!result.ok) {
+        onNotice(result.userText || "打不开文件夹。", "warn");
+        return;
+      }
+      onNotice(`已打开所在文件夹：${dirOfEditorial(targetPath)}`, "ok");
       return;
     }
-    if (!api || typeof api.revealPath !== "function") {
-      onNotice("这个版本的本地服务不支持打开文件夹。", "warn");
+    // 没有具体文件 → 打开下载目录本身（0.5.0）。
+    if (!api || typeof api.revealDownloadDir !== "function") {
+      onNotice("这个版本的本地服务不支持打开下载目录。", "warn");
       return;
     }
-    const result = await api.revealPath(targetPath);
+    const result = await api.revealDownloadDir();
     if (!result.ok) {
-      onNotice(result.userText || "打不开文件夹。", "warn");
+      onNotice(result.userText || "打不开下载目录。", "warn");
       return;
     }
-    onNotice(`已打开所在文件夹：${dirOfEditorial(targetPath)}`, "ok");
+    onNotice("已打开下载目录。", "ok");
   }
 
   /* ------------------ 多选与批量操作（TASK-FIX17-C R2） ------------------ */
@@ -2329,6 +2357,17 @@ export default function createFilePanel(elements) {
       title: "上传文件（支持多选）",
     }, "上传");
     tools.appendChild(upload);
+
+    // 0.5.0：独立的「下载目录」入口。不能只把按钮塞进 savedHint ——
+    // 那行默认 hidden，没下载过文件时用户根本点不到（实测反馈「点了没反应」）。
+    const revealDirButton = el("button", {
+      type: "button",
+      className: "file-panel-btn file-panel-btn-quiet",
+      "data-role": "files-reveal-dir",
+      title: "打开下载目录",
+    }, "下载目录");
+    revealDirButton.addEventListener("click", () => void revealSaved());
+    tools.appendChild(revealDirButton);
 
     // 文件选择框（必须有：拖拽只是锦上添花）。
     const picker = el("input", {

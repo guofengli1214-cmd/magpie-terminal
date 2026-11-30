@@ -710,9 +710,25 @@ export default function createSettingsPanel(elements) {
     return "failed";
   }
 
-  /** 调 `/api/fs/reveal` 打开刚导出的日志所在文件夹。 */
+  /**
+   * 调 `/api/fs/reveal` 打开刚导出的日志所在文件夹；
+   * 没有导出记录（刷新过页面 / 这次会话没导出）时打开**下载目录本身**（0.5.0）。
+   * 以前这里是静默 `return`，用户点了完全没反应。
+   */
   async function revealExported() {
-    if (!lastExportedPath) return;
+    if (!lastExportedPath) {
+      if (!api || typeof api.revealDownloadDir !== "function") {
+        setStatus("这个版本的本地服务不支持打开下载目录。", "error");
+        return;
+      }
+      const opened = await api.revealDownloadDir();
+      if (!opened.ok) {
+        setStatus(opened.userText || "打不开下载目录。", "error");
+        return;
+      }
+      setStatus("已打开下载目录。", "ok");
+      return;
+    }
     if (!api || typeof api.revealPath !== "function") {
       setStatus("这个版本的本地服务不支持打开文件夹。", "error");
       return;
@@ -1277,11 +1293,12 @@ export default function createSettingsPanel(elements) {
       "清空日志",
     );
     logClearButton.addEventListener("click", () => void clearLogs());
-    // TASK-FIX17-L1 R4：导出到目录后才有意义（未导出时隐藏）。
+    // 0.5.0：不再默认隐藏 —— 没导出过日志时点它会打开下载目录本身，
+    // 所以按钮一开始就该看得见（以前点了完全没反应）。
     logRevealButton = el(
       "button",
-      { type: "button", "data-role": "logs-reveal", hidden: true },
-      "打开所在文件夹",
+      { type: "button", "data-role": "logs-reveal" },
+      "打开下载目录",
     );
     logRevealButton.addEventListener("click", () => void revealExported());
     logRow.append(logExportButton, logClearButton, logRevealButton);

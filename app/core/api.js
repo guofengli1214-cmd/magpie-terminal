@@ -409,9 +409,20 @@ export default {
   /**
    * POST /api/fs/reveal（TASK-FIX17-L1 R6）：在文件管理器里定位到下载目录里的文件。
    * 路径不在下载目录内 → 400 `REVEAL_OUT_OF_SCOPE`。
+   *
+   * 不带 path 时服务端打开下载目录本身（0.5.0，见 `revealDownloadDir()`）。
    */
   revealPath(path) {
     return sendJson("/api/fs/reveal", "POST", { path });
+  },
+  /**
+   * POST /api/fs/reveal 不带 path（0.5.0）：直接打开「下载目录」本身。
+   *
+   * 用户没下载过文件（或刷新过页面，前端不知道 `lastSavedPath`）时也要有反应，
+   * 所以这里不传路径，让服务端自己解析下载目录（未设置时用默认目录）。
+   */
+  revealDownloadDir() {
+    return sendJson("/api/fs/reveal", "POST", {});
   },
   /** 写文本（原始 body，不是 JSON）。 */
   fsWrite(target, path, text) {
