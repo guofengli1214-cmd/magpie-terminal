@@ -32,6 +32,10 @@ import { renderMarkdown } from "../vendor/markdown/markdown.js";
 // 纯函数模块，零 DOM 依赖 —— 所以 `node --test` 能直接 import 它做行为断言。
 import { classifyStep } from "./step-kinds.js";
 
+// 0.5.0 D6：放大层从抽屉里抽成共享模块（气泡列也要用同一条能力）。
+// 抽屉这边只把「建在抽屉根节点上」的挂载点传进去，行为与 0.4.0 完全一致。
+import createCardZoom from "./card-zoom.js";
+
 // V4-E：输入框拖拽高度持久化 key（逐字固定）。
 const COMPOSER_HEIGHT_KEY = "magpie.term.composerHeight";
 const COMPOSER_LINE_HEIGHT = 19.375;
@@ -339,10 +343,8 @@ export default function createAiDrawer(elements) {
   let sessionsSub = null;
   let ctxBar = null;
   let newButton = null;
-  /** 放大视图（0.4.0 需求 9）：点任意卡片右上角的「放大」把完整内容铺到抽屉中央。 */
-  let zoomLayer = null;
-  let zoomTitle = null;
-  let zoomBody = null;
+  /** 放大视图（0.4.0 需求 9 → 0.5.0 D6 共享模块）：建在抽屉根节点上，行为不变。 */
+  let cardZoom = null;
 
   /* ---------------- 结构 ---------------- */
 
@@ -487,59 +489,25 @@ export default function createAiDrawer(elements) {
 
     // 卡片放大层：挂在抽屉根节点 host 上（不是 document.body —— 抽屉一关它就会留在屏幕上）。
     // 必须放在 buildShell 末尾：buildShell 开头 host.textContent = "" 会清掉一切。
-    zoomLayer = el("div", {
-      "data-role": "agent-card-zoom",
-      className: "card-zoom",
-      role: "dialog",
-      "aria-modal": "true",
-      hidden: "",
-    });
-    const zoomBox = el("div", { className: "card-zoom-box" });
-    const zoomHead = el("div", { className: "card-zoom-head" });
-    zoomTitle = el("span", { className: "card-zoom-title", "data-role": "card-zoom-title" }, "");
-    const zoomClose = el("button", { type: "button", className: "card-zoom-close", "aria-label": "关闭" }, "✕");
-    zoomClose.addEventListener("click", () => closeZoom());
-    zoomHead.append(zoomTitle, zoomClose);
-    zoomBody = el("div", { className: "card-zoom-body", "data-role": "card-zoom-body" });
-    zoomBox.append(zoomHead, zoomBody);
-    zoomLayer.appendChild(zoomBox);
-    zoomLayer.addEventListener("click", (event) => {
-      // 点遮罩关闭；点内容不关（用户要在里面滚动/选文字）。
-      if (event.target === zoomLayer) closeZoom();
-    });
-    host.appendChild(zoomLayer);
+    // 0.5.0 D6：建 DOM / 开 / 关 / Esc 都搬进 ui/card-zoom.js（气泡列用同一个模块），
+    // 这里只传挂载点 —— 抽屉里原有的放大按钮与抽屉行为一字不变。
+    cardZoom = createCardZoom({ mount: host });
   }
 
   /* ---------------- 卡片放大（0.4.0 需求 9） ---------------- */
 
+  // 0.5.0 D6：放大层的开 / 关 / Esc 全在 ui/card-zoom.js（focus 也带 preventScroll，
+  // 与 TASK-FIX17-D R1 同一条规矩）。抽屉这边只是转发，保持原来的函数名。
   function openZoom(title, nodes) {
-    if (!zoomLayer) return;
-    zoomTitle.textContent = title;
-    zoomBody.textContent = "";
-    zoomBody.append(...nodes);
-    zoomLayer.removeAttribute("hidden");
-    zoomLayer.dataset.open = "true";
-    const focusTarget = zoomLayer.querySelector(".card-zoom-close");
-    // TASK-FIX17-D R1：抽屉里的任何 focus() 都必须 preventScroll，否则浏览器会把
-    // `.main` 横向滚出去（问题 7 的复发路径）。
-    if (focusTarget && typeof focusTarget.focus === "function") {
-      try {
-        focusTarget.focus({ preventScroll: true });
-      } catch {
-        // 老内核不认 options：焦点不是安全边界，忽略。
-      }
-    }
+    if (cardZoom) cardZoom.open(title, nodes);
   }
 
   function closeZoom() {
-    if (!zoomLayer) return;
-    zoomLayer.setAttribute("hidden", "");
-    zoomLayer.dataset.open = "false";
-    zoomBody.textContent = "";
+    if (cardZoom) cardZoom.close();
   }
 
   function isZoomOpen() {
-    return Boolean(zoomLayer && zoomLayer.dataset.open === "true");
+    return Boolean(cardZoom && cardZoom.isOpen());
   }
 
   /* ---------------- 上下文条 / 会话头 ---------------- */
@@ -1177,18 +1145,9 @@ export default function createAiDrawer(elements) {
    * 不会出现「卡片显示的和放大后看到的不一样」。
    */
   function buildZoomButton(label, nodes) {
-    const btn = el("button", {
-      type: "button",
-      className: "card-zoom-btn",
-      "data-role": "card-zoom-open",
-      title: "放大看完整内容",
-      "aria-label": "放大看完整内容",
-    }, "⤢");
-    btn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      openZoom(label, nodes);
-    });
-    return btn;
+    // 0.5.0 D6：按钮本体也由共享模块建（24×24 命中盒 + aria-label 两条都在那边）。
+    if (cardZoom) return cardZoom.buildButton(label, nodes);
+    return el("span", {});
   }
 
   function buildApprovalCard(approval) {
@@ -2058,6 +2017,8 @@ export default function createAiDrawer(elements) {
 
       // 0.4.0 需求 9：放大视图的 Esc 关闭。单独一条监听、与上面两条菜单互不影响
       // （放大层可以盖在时间线上，与模型/会话下拉无关）。
+      // 0.5.0 D6：共享模块自己也监听 document 上的 Esc（气泡列的放大层不在抽屉里，
+      // 抽屉这条 host 监听收不到），两处走同一个 close()，重复调用是幂等的。
       host.addEventListener("keydown", (event) => {
         if (isZoomOpen() && event.key === "Escape") {
           event.stopPropagation();

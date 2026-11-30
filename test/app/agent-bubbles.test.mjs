@@ -1187,3 +1187,85 @@ test("新增2：气泡在列里按自然高度排（flex: 0 0 auto），否则 4
     "容器一旦不再是 flex 列，这条规则的前提就变了",
   );
 });
+
+/* ================================== 0.5.0 R2：D5 窄窗 / D4 钉住 / D6 放大入口的 CSS */
+
+test("R2-D5：.bubble-actions 换行、.bubble-btn 不换行不伸缩（窄窗不许把按钮压成竖条）", () => {
+  const actions = blockOf(CSS_STRIPPED, ".bubble-actions");
+  assert.match(actions, /flex-wrap:\s*wrap/, "放不下就换行，不许压扁按钮");
+  const btn = blockOf(CSS_STRIPPED, ".bubble-btn");
+  assert.match(btn, /white-space:\s*nowrap/, "按钮里的字不许被拆成一行一个");
+  assert.match(btn, /flex:\s*0\s+0\s+auto/, "按钮不许被 flex 压缩");
+  // 380px 视口下 42×163（每字一行）的根因就是这两条缺席。
+  assert.equal(/white-space:\s*pre-wrap/.test(btn), false);
+});
+
+test("R2-D5：@media (max-width: 480px) 把按钮排成一列铺满（含 0 内边距的理由）", () => {
+  const at = SECTION_CODE.indexOf("@media (max-width: 480px)");
+  assert.ok(at >= 0, "气泡段里必须有窄窗断点");
+  const rest = SECTION_CODE.slice(at);
+  const open = rest.indexOf("{");
+  const close = rest.indexOf("\n}", open);
+  const body = rest.slice(open + 1, close > open ? close : open + 400);
+  assert.match(body, /\.bubble-actions\s*\{[^}]*flex-direction:\s*column/, "窄窗改成一列");
+  assert.match(body, /\.bubble-actions\s*\{[^}]*align-items:\s*stretch/, "每个按钮铺满整行");
+  assert.match(body, /\.bubble-btn\s*\{[^}]*padding:\s*6px 0/, "窄窗必须把左右内边距收到 0（否则仍溢出）");
+  assert.match(body, /\.bubble-btn\s*\{[^}]*max-width:\s*100%/, "极端窄列时按钮自己收敛");
+});
+
+test("R2-D4：钉住 / 焦点环两条都在气泡段里，且段内 0 处 transition / animation", () => {
+  assert.match(
+    blockOf(CSS_STRIPPED, '.agent-bubbles .agent-bubble[data-pinned="true"] .bubble-body'),
+    /display:\s*block/,
+  );
+  assert.match(
+    blockOf(CSS_STRIPPED, '.agent-bubbles .agent-bubble[data-pinned="true"] .bubble-actions'),
+    /display:\s*flex/,
+  );
+  assert.match(blockOf(CSS_STRIPPED, ".agent-bubble:focus-visible"), /outline:\s*2px solid var\(--term-focus\)/);
+  // 既有硬断言继续成立（AC6）。
+  assert.equal(/\btransition\s*:/.test(SECTION_CODE), false, "气泡段仍不许有 transition");
+  assert.equal(/\banimation\s*:/.test(SECTION_CODE), false, "气泡段仍不许有 animation");
+  assert.equal(/@keyframes/.test(SECTION_CODE), false, "气泡段仍不许有 @keyframes");
+  // 也不许偷偷用 min-width 撑列（R7 的既有断言）。
+  assert.equal(/min-width/.test(blockOf(CSS_STRIPPED, ".agent-bubbles")), false, ".agent-bubbles 仍不许有 min-width");
+});
+
+test("R2-D5/D4：气泡段里的选择器仍然只归本段（新加的钉住 / 窄窗 / 触屏三条也不例外）", () => {
+  // 与 R7 同一套判定，但只看「新加的那几条」—— 段内选择器白名单没被打破。
+  const selectors = [...SECTION_CODE.matchAll(/(^|\})\s*([^{}@]+)\{/g)].map((m) => m[2].trim());
+  assert.ok(selectors.length >= 20);
+  for (const selector of selectors) {
+    const ok =
+      /^(\.agent-bubbles|\.agent-bubble|\.bubble-)/.test(selector) ||
+      /^html\[data-files-open="true"\]/.test(selector) ||
+      /^\[data-role="app"\]/.test(selector) ||
+      /^\[data-role="main"\]/.test(selector) ||
+      /^\[data-role="bubble-approve"\]/.test(selector) ||
+      /^\[data-role="bubble-rest"\]/.test(selector) ||
+      /^\.agent-bubbles:hover/.test(selector);
+    assert.ok(ok, `气泡段里出现了不该在这里的选择器：${selector}`);
+  }
+});
+
+test("R2-D6：气泡里的放大按钮走共享模块（createCardZoom + zoomMount），不自己建层", () => {
+  assert.ok(BUBBLES_CODE.includes('import createCardZoom from "./card-zoom.js";'), "必须 import 共享放大模块");
+  assert.match(BUBBLES_CODE, /zoomMount = null/, "构造参数要有 zoomMount");
+  assert.match(
+    BUBBLES_CODE,
+    /const zoomHost = zoomMount \|\| findZoomHost\(\);/,
+    "挂载点：注入优先，其次自己找 index.html 的宿主",
+  );
+  assert.match(BUBBLES_CODE, /const cardZoom = zoomHost \? createCardZoom\(\{ mount: zoomHost \}\) : null;/);
+  assert.ok(
+    BUBBLES_CODE.includes('[data-role="agent-card-zoom-host"]'),
+    "必须认 index.html 的宿主（app.js 不在本卡可改范围内）",
+  );
+  // 气泡绝不自己造 .card-zoom 层（那样又会回到「挂在列里被裁掉」的老路）。
+  assert.equal(/className: "card-zoom"/.test(BUBBLES_CODE), false, "翻层由共享模块建");
+  assert.ok(BUBBLES_CODE.includes('"aria-label": ZOOM_BUTTON_LABEL'), "按钮 aria-label 走常量");
+  assert.ok(BUBBLES_JS.includes('const ZOOM_BUTTON_LABEL = "放大查看这张卡片";'), "文案逐字");
+  // 命中盒 24×24 由 .card-zoom-btn 给（ui-scale.test.mjs 已锁）。
+  assert.match(blockOf(CSS_STRIPPED, ".card-zoom-btn"), /width:\s*24px/);
+  assert.match(blockOf(CSS_STRIPPED, ".card-zoom-btn"), /height:\s*24px/);
+});

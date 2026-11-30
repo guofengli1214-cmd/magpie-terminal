@@ -38,6 +38,9 @@ import { renderMarkdown } from "../vendor/markdown/markdown.js";
 // 所以这里 import 不会把抽屉的 DOM 或状态一起拖进来。
 import { buildDiffBlock, toReviewView, reviewHeadline } from "./ai-drawer.js";
 
+// 0.5.0 D6：气泡里的「放大」复用抽屉那套放大层（同一个模块，不同的挂载点）。
+import createCardZoom from "./card-zoom.js";
+
 /** 步骤状态符号（逐字与抽屉 ai-drawer.js 的 STEP_GLYPH 一致，不另造一套）。 */
 const STATUS_GLYPH = {
   pending: "·",
@@ -91,6 +94,60 @@ function el(tag, attrs = {}, text) {
   }
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+/**
+ * index.html 里的放大层宿主（`.main` 里、气泡列挂载点之后、把手之前）。
+ *
+ * 为什么模块自己找、而不要求 app.js 传：app.js 不在本卡的允许改动清单里
+ * （0.5.0 R2 §3），而挂载点已经写进 index.html —— 组件找不到它才退化成「没有放大按钮」。
+ * 找不到（测试 / 精简页面）时返回 null —— 绝不回落到页面根（`<body>`：
+ * 那样放大层会飘到整页底部，正是旧浮层卡的老毛病）。
+ */
+function findZoomHost() {
+  try {
+    if (typeof document === "undefined" || !document || typeof document.querySelector !== "function") {
+      return null;
+    }
+    return document.querySelector('[data-role="agent-card-zoom-host"]');
+  } catch {
+    return null;
+  }
+}
+
+/** 气泡内放大按钮的标签（逐字，与抽屉一致）。 */
+const ZOOM_BUTTON_LABEL = "放大查看这张卡片";
+const ZOOM_BUTTON_GLYPH = "⤢";
+
+/**
+ * 展开 / 收起时把「用户正在读的那一条」钉在原位（0.5.0 D3）。
+ *
+ * 纯函数，不碰 DOM：给定锚点元素在**变化前**的视口 top、**变化后**的视口 top
+ * 与变化前的 scrollTop，算出「要让锚点不动，scrollTop 该是多少」。
+ *
+ * 判定线与 CARD K1/K2 一致：位移 ≤ 1px 不算跳（亚像素与滚动条取整都会 ±1）；
+ * 任何非有限值一律返回 null（调用方据此什么都不做，绝不把 scrollTop 写成 NaN）。
+ *
+ * @param {{anchorTop?: number, newTop?: number, scrollTop?: number}} input
+ * @returns {number|null} 新的 scrollTop；不需要补偿时 null。
+ */
+export function computeExpandAnchor(input) {
+  // `= {}` 只在 undefined 时生效，null 会直接炸 —— 调用方（探针 / 测试 / 事件边角）
+  // 传 null 是很容易发生的，而这里「算不出来」的正确回话就是 null，不是抛。
+  const source = input && typeof input === "object" ? input : {};
+  const anchorTop = Number(source.anchorTop);
+  const newTop = Number(source.newTop);
+  const scrollTop = Number(source.scrollTop);
+  if (!Number.isFinite(anchorTop) || !Number.isFinite(newTop) || !Number.isFinite(scrollTop)) {
+    return null;
+  }
+  const delta = newTop - anchorTop;
+  if (!Number.isFinite(delta) || Math.abs(delta) <= 1) return null;
+  const next = scrollTop + delta;
+  if (!Number.isFinite(next)) return null;
+  // 浏览器会把越界的 scrollTop 自己夹回 [0, scrollHeight-clientHeight]，
+  // 这里不预夹：夹了反而与真实滚动位置差一截（K2 要的是 ±2）。
+  return next;
 }
 
 /** 任何值 → 去掉首尾空白的字符串（非字符串一律当空，不猜）。 */
@@ -153,6 +210,7 @@ export default function createAgentBubbles(options = {}) {
     onApprove = () => false,
     onNotice = () => {},
     isDrawerOpen: isDrawerOpenOption = () => false,
+    zoomMount = null,
   } = options || {};
 
   // 没有挂载点 → 空壳。绝不回落到页面根：那样气泡会飘到整页底部（旧浮层卡的老毛病），
@@ -189,6 +247,17 @@ export default function createAgentBubbles(options = {}) {
     "data-visible": "false",
   });
   mount.appendChild(root);
+
+  /**
+   * 气泡里的放大层（0.5.0 D6）。
+   *
+   * 挂载点优先用注入的 zoomMount，其次自己找 index.html 里的
+   * `[data-role="agent-card-zoom-host"]`（.main 里，气泡列之后、把手之前）——
+   * **不能**挂进气泡列自己：列是 overflow-y:auto，绝对定位的遮罩会被裁在列宽 25% 里。
+   * 两处都拿不到时 cardZoom 为 null，气泡就不画放大按钮（点了没反应比没有按钮更坏）。
+   */
+  const zoomHost = zoomMount || findZoomHost();
+  const cardZoom = zoomHost ? createCardZoom({ mount: zoomHost }) : null;
 
   /** key → { node, head, who, glyph, tag, body, sig }。这是「不重建」的全部秘密。 */
   const rows = new Map();
@@ -279,6 +348,92 @@ export default function createAgentBubbles(options = {}) {
       // 老服务端 / 老会话文件里的 diff 字段可能不完整：跳过，绝不许因此抛错。
       return null;
     }
+  }
+
+  /* ---------------- 键盘路径（0.5.0 D4） ---------------- */
+
+  /**
+   * 切「固定展开」（`data-pinned`）。
+   *
+   * 收起态的正文只靠 `:hover` / `:focus-within` 打开 —— 而收起态里唯一能聚焦的
+   * 就是气泡自己（按钮在 `display:none` 的 `.bubble-actions` 里），所以键盘用户
+   * 必须能用一个键把这一条钉住，否则他一 Tab 过去正文就没了、按钮也摸不到。
+   *
+   * `aria-expanded` 同步，读屏用户才知道这条卡现在是展开的。
+   */
+  function setPinned(node, pinned) {
+    if (!node) return;
+    if (pinned) {
+      node.dataset.pinned = "true";
+      node.setAttribute("aria-expanded", "true");
+    } else {
+      delete node.dataset.pinned;
+      node.removeAttribute("data-pinned");
+      node.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  /** 当前是否「固定展开」。 */
+  function isPinned(node) {
+    return Boolean(node && (node.dataset.pinned === "true" || node.getAttribute("data-pinned") === "true"));
+  }
+
+  /**
+   * 气泡上的键：Enter / Space 切固定展开（Space 要 preventDefault，否则会把列往下滚一屏）。
+   *
+   * 只处理「焦点就在气泡自己身上」的情形：焦点在里面的按钮 / 链接 / `<details>` 时必须
+   * 留给它们（那些控件自己会吃 Enter / Space，冒泡到这里的才可能是误触）。
+   */
+  function onBubbleKeyDown(event) {
+    if (!event) return;
+    const key = event.key;
+    if (key !== "Enter" && key !== " " && key !== "Spacebar") return;
+    if (event.target !== event.currentTarget) return;
+    if (event.preventDefault) event.preventDefault();
+    if (event.stopPropagation) event.stopPropagation();
+    setPinned(event.currentTarget, !isPinned(event.currentTarget));
+  }
+
+  /**
+   * 放大按钮的内容：**克隆当前正文节点**（与卡片上看到的一模一样），
+   * 并在点击那一刻才求值 —— 每帧 updateRow 会原地改写 body，提前克隆会失真。
+   * 副本上的 `id` 全部去掉（避免与页面上那份重复）。
+   */
+  function zoomNodesOf(body) {
+    const clone = body.cloneNode(true);
+    clone.removeAttribute("id");
+    const strip = (node) => {
+      if (!node || !node.children) return;
+      for (const child of node.children) {
+        if (typeof child.removeAttribute === "function") child.removeAttribute("id");
+        strip(child);
+      }
+    };
+    strip(clone);
+    return [clone];
+  }
+
+  /** 头右侧的「放大查看这张卡片」（最小 24×24 命中盒，样式在 components.css 的 .card-zoom-btn）。 */
+  function buildBubbleZoom(body) {
+    if (!cardZoom) return null;
+    const button = el(
+      "button",
+      {
+        type: "button",
+        className: "card-zoom-btn",
+        "data-role": "card-zoom-open",
+        title: ZOOM_BUTTON_LABEL,
+        "aria-label": ZOOM_BUTTON_LABEL,
+      },
+      ZOOM_BUTTON_GLYPH,
+    );
+    // 不用模块的 buildButton（它的 label / nodes 是固定入参），这里要的是
+    // 「点击那一刻克隆**这一条**的正文」—— 同为 一个 open()，只是绑定更准。
+    button.addEventListener("click", (event) => {
+      if (event && event.stopPropagation) event.stopPropagation();
+      cardZoom.open(ZOOM_BUTTON_LABEL, () => zoomNodesOf(body));
+    });
+    return button;
   }
 
   /* ---------------- 造一条 / 更新一条 ---------------- */
@@ -377,6 +532,10 @@ export default function createAgentBubbles(options = {}) {
     const node = el("div", {
       className: "agent-bubble",
       "data-kind": spec.kind,
+      // 0.5.0 D4：**每条**气泡都进 Tab 序列（只在可交互的气泡上加会导致
+      // 「为什么这条能 Tab 那条不能」的疑惑；一致、简单，也是卡片明写推荐的做法）。
+      tabindex: "0",
+      "aria-expanded": "false",
       ...(spec.status ? { "data-status": spec.status } : {}),
     });
     if (spec.title) node.setAttribute("title", spec.title);
@@ -389,7 +548,13 @@ export default function createAgentBubbles(options = {}) {
 
     const body = el("div", { className: "bubble-body" });
     fillBody(body, spec);
+    // 0.5.0 D6：确认卡与带 diff 的气泡在头右侧给一个放大入口（需求 8「点卡片放大」）。
+    if (spec.kind === "approval" || spec.diff) {
+      const zoom = buildBubbleZoom(body);
+      if (zoom) head.appendChild(zoom);
+    }
     node.append(head, body);
+    node.addEventListener("keydown", onBubbleKeyDown);
 
     const row = { node, head, who, glyph, tag, body, sig: signatureOf(spec) };
 
@@ -636,6 +801,286 @@ export default function createAgentBubbles(options = {}) {
     return specs;
   }
 
+  /* ---------------- 展开锚点补偿（0.5.0 D3） ---------------- */
+
+  /**
+   * 鼠标移进 / 移出时，把「用户正在读的那一条」钉在原来的位置。
+   *
+   * 为什么要这么做：宽度 25% → 45% 是瞬间切换（气泡段严禁 transition），重排会把
+   * 每一条的位置全部重算。走查实测（probe-v09e-jump）：hover 后内容高从 1280px 长到
+   * 3463px、scrollTop 仍在 611，用户盯着的那一条被顶出视口 1405px，确认卡上的按钮
+   * 跑到视口下方 2174px —— 必须先滚一次才点得到。
+   *
+   * 为什么必须**提前记**几何：实测（.dispatch/0.5.0/r2/scratch/hover-layout.json）
+   * Chrome 在派发 pointerenter **之前**就已完成样式重算与布局 —— 处理函数里
+   * getBoundingClientRect() 拿到的已经是展开后的几何（列宽 344→619、目标气泡
+   * top 93→505）。所以「变化前」的几何只能在上一次稳定时刻存下来：
+   *   * 每次 render / 用户滚轮滚动 / 窗口尺寸变化之后；
+   *   * 鼠标在列上移动时（节流到一帧）。
+   * 存的是**整个列里每条气泡**的视口 top/bottom 与当时的 scrollTop —— 只有整列都记，
+   * 才能回答「切换之前鼠标压着的是哪一条」（切换之后同一个坐标指向的是另一条）。
+   *
+   * 补偿只有一次同步的 `root.scrollTop = …`：不用 smooth，也不写任何过渡，
+   * 用户看到的就是「位置没变」（没有可感知的滑动过程）。
+   */
+  /** 鼠标是不是在列上（pointerenter/leave 维护）。 */
+  let pointerInside = false;
+  /** 提前记下的一整列几何：{ positions: [{node, top, bottom}], scrollTop }。 */
+  let anchorMemo = null;
+  /** 已排队的补偿帧（连发 enter/leave 时只补一次，避免两次补偿叠加）。 */
+  let anchorFrame = 0;
+  /** 已排队的「重新记几何」帧（pointermove 可能每毫秒都来，不能每次都扫一遍）。 */
+  let memoFrame = 0;
+  /**
+   * 「展开之前」那一份几何 —— 专门留给**离开**时还原用。
+   *
+   * 为什么不能复用 anchorMemo：进入之后 anchorMemo 会被「展开后的几何」覆盖，
+   * 而还原必须用展开前那一份才能精确回到原来的 scrollTop（推导见 applyAnchor 注释）。
+   * 鼠标在展开态里移动 / 用户滚动都不会动这一份。
+   */
+  let preExpandMemo = null;
+  /**
+   * 「进入时鼠标压在哪一条」的视口 y —— 离开时必须用它来选锚点。
+   *
+   * pointerleave 的 clientY 是**鼠标离开那一刻旁边那个点**（实测：进入 99、
+   * 离开 300），拿它去找锚点会钉到完全另一条气泡，scrollTop 就还原不回去。
+   */
+  let preExpandY = null;
+
+  /** 扫一遍整列，记下每条气泡此刻的视口几何（= 「下一次变化之前」的那一份）。 */
+  function recordGeometry() {
+    const positions = [];
+    for (const bubble of root.querySelectorAll(".agent-bubble")) {
+      if (typeof bubble.getBoundingClientRect !== "function") continue;
+      const box = bubble.getBoundingClientRect();
+      const top = box ? Number(box.top) : NaN;
+      if (!Number.isFinite(top)) continue;
+      positions.push({ node: bubble, top, bottom: Number(box.bottom) });
+    }
+    anchorMemo = { positions, scrollTop: Number(root.scrollTop) };
+    return anchorMemo;
+  }
+
+  /** 下一帧再记（pointermove 用；同帧多次调用只记一次）。 */
+  function scheduleRecord() {
+    if (memoFrame) return;
+    // 有补偿在排队：那一帧补完会自己重记，这里再记一次反而会把新几何记成「变化前」。
+    if (anchorFrame) return;
+    const raf =
+      typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+    memoFrame = raf(() => {
+      memoFrame = 0;
+      recordGeometry();
+    });
+  }
+
+  /**
+   * 在**提前记下的**几何里找「鼠标压着的那一条」。
+   *
+   * 顺序：包含 y 的那条 → 最近的那条（鼠标落在缝隙里）→ 视口内第一条完整可见的。
+   * 拿不到（列是空的 / fake DOM 没有几何）就返回 null，调用方什么也不做。
+   */
+  function anchorFromMemo(y, source) {
+    const memo = source || anchorMemo;
+    if (!memo || memo.positions.length === 0) return null;
+    if (Number.isFinite(y)) {
+      const inside = memo.positions.find((item) => y >= item.top && y <= item.bottom);
+      if (inside) return inside;
+      let nearest = null;
+      let best = Infinity;
+      for (const item of memo.positions) {
+        const distance = y < item.top ? item.top - y : y - item.bottom;
+        if (distance < best) {
+          best = distance;
+          nearest = item;
+        }
+      }
+      if (nearest) return nearest;
+    }
+    // 没有鼠标坐标：退化到「第一条完整可见的」。
+    const h = typeof window !== "undefined" && Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+    return (
+      memo.positions.find((item) => item.top >= 0 && (h === 0 || item.bottom <= h)) ||
+      memo.positions[0] ||
+      null
+    );
+  }
+
+  /**
+   * 把锚点补回原位：拿「提前记的 top」与「现在的 top」比，差多少就补多少 scrollTop。
+   *
+   * 只做一次同步的 `root.scrollTop = …`（没有 smooth、没有过渡），补完立刻重记几何 ——
+   * 下一次（离开 / 再进入）比对的就是这次补偿后的稳定状态，绝不会叠加补偿。
+   *
+   * 为什么「离开」要用展开前那一份：设展开前 scrollTop=S0、锚点在内容里的偏移 O_c
+   * （收起态排布）、展开后变成 O_e。
+   *   进入：T0=colTop+O_c−S0 → 补到 T1 不变 → S1=S0+(O_e−O_c)。
+   *   离开：T1=colTop+O_e−S1 → 补到 T2=T1 → S2=S1+(O_c−O_e)=S0。
+   * 所以只要「离开」时比的是**同一个锚点、同一份展开前几何**，scrollTop 就精确回到 S0
+   * （K2 要的是 ±2）。用展开后那份几何去比，钉住的就是另一条气泡，会漂。
+   *
+   * @param {number} [clientY] 鼠标的视口 y（决定钉哪一条；不传就退化为「第一条完整可见」）
+   * @param {{memo?: object}} [options] memo 指定用哪一份几何（默认 anchorMemo）
+   * @returns {{applied: boolean, next: number|null, delta: number|null}} 给测试与探针的记账
+   */
+  function applyAnchor(clientY, options = {}) {
+    const useMemo = options && options.memo ? options.memo : anchorMemo;
+    const anchor = anchorFromMemo(clientY, useMemo);
+    const memo = useMemo;
+    if (!memo || !anchor || !anchor.node || typeof anchor.node.getBoundingClientRect !== "function") {
+      // 没有可用的锚点：重记一份，下次还有机会。
+      recordGeometry();
+      return { applied: false, next: null, delta: null };
+    }
+    const box = anchor.node.getBoundingClientRect();
+    const newTop = box ? Number(box.top) : NaN;
+    const delta = newTop - anchor.top;
+    // 输入是**当前**的 scrollTop（不是 memo 里记的那个）：把内容整体挪 −delta
+    // 就能让这条回到 anchor.top。进入时两者相同（浏览器没动过滚动位置），
+    // 离开时可能已经不同（尺寸缩回时 Chrome 自己会夹/调一次 scrollTop），
+    // 用记下来的那个值会再多算一次差值、把位置补飞（实测 −338 而不是 0）。
+    const next = computeExpandAnchor({
+      anchorTop: anchor.top,
+      newTop,
+      scrollTop: Number(root.scrollTop),
+    });
+    if (next !== null) root.scrollTop = next;
+    // 补完（或本来就不用补）立刻重记：这份新几何就是下一次的「变化前」。
+    recordGeometry();
+    return {
+      applied: next !== null,
+      next,
+      delta: Number.isFinite(delta) ? delta : null,
+    };
+  }
+
+  /** 排一帧后补偿：等布局稳定再一次性赋值 scrollTop（不要 smooth、不要过渡）。 */
+  function scheduleAnchor(clientY, options = {}) {
+    const memo = options && options.memo ? options.memo : anchorMemo;
+    if (!memo) {
+      // 还没有任何几何记录（比如列刚建出来就 hover）：记一份，这一轮不补。
+      recordGeometry();
+      return;
+    }
+    if (anchorFrame) {
+      const cancel = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout;
+      try {
+        cancel(anchorFrame);
+      } catch {
+        // 取消不了也没关系：下一帧只会补一次。
+      }
+    }
+    if (memoFrame) {
+      const cancel = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout;
+      try {
+        cancel(memoFrame);
+      } catch {
+        // 同上。
+      }
+      memoFrame = 0;
+    }
+    const raf =
+      typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+    const useMemo = memo;
+    anchorFrame = raf(() => {
+      anchorFrame = 0;
+      applyAnchor(clientY, { memo: useMemo });
+    });
+  }
+
+  /* ---------------- 监听（destroy 时要全部摘掉，不能把闭包留在页面上） ---------------- */
+
+  function onPointerEnter(event) {
+    pointerInside = true;
+    const y = event && Number.isFinite(event.clientY) ? event.clientY : undefined;
+    // 展开前的几何只能靠**提前记**（enter 派发时样式已经切完，现量是展开后的）。
+    // render / scroll / pointermove 都会顺手记，所以 anchorMemo 就是最近一次收起态的几何。
+    if (!anchorMemo) recordGeometry();
+    preExpandMemo = anchorMemo;
+    preExpandY = Number.isFinite(y) ? y : null;
+    // 若这一份其实是展开态（上一次离开时补偿没记成），它仍然自洽：
+    // 进入的补偿本身是幂等的（位置已经对了 → delta≈0 → 不赋值）。
+    scheduleAnchor(y, { memo: preExpandMemo });
+  }
+
+  function onPointerLeave(event) {
+    pointerInside = false;
+    const leaveY = event && Number.isFinite(event.clientY) ? event.clientY : undefined;
+    const restore = preExpandMemo;
+    const restoreY = preExpandY;
+    preExpandMemo = null;
+    preExpandY = null;
+    if (restore) {
+      // 还原：用「展开前」那份几何 + **进入时**的 y（leave 的 y 已经指到别处了）
+      // → 精确回到展开前的 scrollTop。
+      scheduleAnchor(Number.isFinite(restoreY) ? restoreY : leaveY, { memo: restore });
+      return;
+    }
+    scheduleAnchor(leaveY);
+  }
+
+  /**
+   * 键盘焦点进来：把这条气泡滚进列的可见区。
+   *
+   * 为什么必须做：展开态整列内容能到 3000+px（40 条全展开），键盘用户从「底部那条」
+   * 往前 Tab 时，焦点会落在视口外 —— 屏幕上什么都没发生，他只能盲按。这里用**自己
+   * 算 scrollTop**，绝不用 scrollIntoView（那会连 `.main` 一起横向滚，问题 7 的老坑）。
+   */
+  function onFocusIn(event) {
+    const target = event && event.target;
+    if (!target || typeof target.closest !== "function") return;
+    const bubble = target.closest(".agent-bubble");
+    if (!bubble || !root.contains(bubble)) return;
+    if (typeof bubble.getBoundingClientRect !== "function" || typeof root.getBoundingClientRect !== "function") return;
+    const rr = root.getBoundingClientRect();
+    const br = bubble.getBoundingClientRect();
+    if (!rr || !br || !Number.isFinite(br.top) || !Number.isFinite(br.bottom)) return;
+    // 完整可见（留 4px 余量）就不动：键盘用户已经在看它了。
+    if (br.top >= rr.top + 4 && br.bottom <= rr.bottom - 4) return;
+    if (br.top < rr.top + 4) root.scrollTop += br.top - rr.top - 4;
+    else root.scrollTop += br.bottom - rr.bottom + 4;
+  }
+
+  function onPointerMove() {
+    // 鼠标在列里移动：几何不变，但「压着哪一条」变了 —— 下一个稳定时刻重记一份。
+    if (!pointerInside) return;
+    scheduleRecord();
+  }
+
+  /**
+   * 滚动：不重新量（40 条 × getBoundingClientRect 每帧都做会掉帧），
+   * 而是把记下的视口坐标按 ΔscrollTop 平移 —— 滚动不重排列表，平移是精确的。
+   */
+  function onScroll() {
+    const now = Number(root.scrollTop);
+    if (!anchorMemo) {
+      scheduleRecord();
+      return;
+    }
+    const delta = now - anchorMemo.scrollTop;
+    if (!Number.isFinite(delta) || delta === 0) return;
+    for (const item of anchorMemo.positions) {
+      item.top -= delta;
+      item.bottom -= delta;
+    }
+    anchorMemo.scrollTop = now;
+  }
+
+  function onResize() {
+    // 尺寸变了：整列都会重排，旧坐标作废，下一帧重新量。
+    if (anchorFrame) return;
+    scheduleRecord();
+  }
+
+  root.addEventListener("pointerenter", onPointerEnter);
+  root.addEventListener("pointerleave", onPointerLeave);
+  root.addEventListener("pointermove", onPointerMove);
+  root.addEventListener("focusin", onFocusIn);
+  root.addEventListener("scroll", onScroll, { passive: true });
+  if (typeof window !== "undefined" && window && typeof window.addEventListener === "function") {
+    window.addEventListener("resize", onResize);
+  }
+
   /* ---------------- 渲染 ---------------- */
 
   /**
@@ -690,6 +1135,10 @@ export default function createAgentBubbles(options = {}) {
 
     if (atBottom) root.scrollTop = root.scrollHeight;
 
+    // 0.5.0 D3：渲染之后几何变了，立刻重记一份（这就是下一次 hover 的「变化前」）。
+    // 放在最后：atBottom 已经把 scrollTop 改到发生后的位置，两边对得上。
+    recordGeometry();
+
     const count = keep.length;
     root.dataset.count = String(count);
     return { visible: true, count };
@@ -700,6 +1149,31 @@ export default function createAgentBubbles(options = {}) {
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      // 监听必须先摘：根节点会被移除，但闭包里的锚点 / 帧句柄也会跟着漏。
+      root.removeEventListener("pointerenter", onPointerEnter);
+      root.removeEventListener("pointerleave", onPointerLeave);
+      root.removeEventListener("pointermove", onPointerMove);
+      root.removeEventListener("focusin", onFocusIn);
+      root.removeEventListener("scroll", onScroll);
+      if (typeof window !== "undefined" && window && typeof window.removeEventListener === "function") {
+        window.removeEventListener("resize", onResize);
+      }
+      const cancel = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout;
+      for (const frame of [anchorFrame, memoFrame]) {
+        if (!frame) continue;
+        try {
+          cancel(frame);
+        } catch {
+          // 忽略：帧已经跑过了。
+        }
+      }
+      anchorFrame = 0;
+      memoFrame = 0;
+      anchorMemo = null;
+      preExpandMemo = null;
+      preExpandY = null;
+      pointerInside = false;
+      if (cardZoom) cardZoom.close();
       rows.clear();
       // destroy() 是**唯一**清空 DOM 的地方（组件都销毁了，滚动位置无需保留），
       // 而且走 clearNode：render() 里永远不许出现整段清空那一行。
@@ -710,5 +1184,16 @@ export default function createAgentBubbles(options = {}) {
     get element() {
       return root;
     },
+    /**
+     * 测试钩子（fake DOM 里没有 requestAnimationFrame，也没有真 hover）：
+     * `record()` 记一份当下几何、`apply(clientY?)` 按锚点补偿 scrollTop ——
+     * 两半行为都能在 fake DOM 里单独验证（见 bubble-anchor.test.mjs）。
+     */
+    anchor: {
+      record: () => recordGeometry(),
+      apply: (clientY, options) => applyAnchor(clientY, options),
+    },
+    /** 测试钩子：键盘切固定展开时的唯一入口（与真实 keydown 走同一个函数）。 */
+    setPinned: (node, pinned) => setPinned(node, pinned),
   };
 }

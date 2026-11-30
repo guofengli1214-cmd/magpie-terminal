@@ -71,6 +71,12 @@
       <div data-role="file-panel-host"></div>
       <!-- 0.4.0：抽屉收起时，AI 执行过程以气泡形式贴在终端右侧。由 app/ui/agent-bubbles.js 填充。 -->
       <div data-role="agent-bubbles-host"></div>
+      <!-- 0.5.0 D6：气泡里的「放大」入口用的放大层宿主。
+           挂在 .main 里（在气泡列之后、把手之前）：抽屉收起时它也能盖住终端，
+           z-index 36 压在抽屉（30）与把手（32）之上、设置层（40）之下。
+           class 与 data-role 两份都给：layout.css 只按 class 选（那里不许再出现
+           这个 data-role 名字，AC3 用 grep 断言），组件与探针按 data-role 找。 -->
+      <div class="card-zoom-host" data-role="agent-card-zoom-host"></div>
       <!-- 收起与展开都只有这一个入口：0.4.0 起是终端右上角的 28×28 浮动图标
            （不再占右缘 24px 竖条、也不再让终端让位），展开时贴到抽屉左缘。
            图标与 rail 里那些一致：viewBox 24、fill:none、stroke:currentColor。 -->
