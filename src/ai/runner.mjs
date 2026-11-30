@@ -608,6 +608,14 @@ export function stripTerminalNoise(text) {
  *
  * `stripTerminalNoise()` 本身**不能改**（PowerShell 分支与既有测试都锁定了它的行为）。
  *
+ * R3 的漏网情形（0.5.0-R3B）：cmd 会把提交的命令写进**窗口标题**
+ * `ESC ] 0 ; C:\Windows\system32\conhost.exe - call  echo __MT_E_x__[0] BEL`，
+ * 这段标题里含着结束标记的完整文本 → `splitBuffer()` 取 endMark 的**最后一次**匹配时
+ * 正好落在 OSC 标题内部 → `afterStart.slice(0, match.index)` 把 OSC **从中间切断**。
+ * 切出来的半截 OSC 没有 BEL/ST，上面那条「完整 OSC」正则要求有终止符 → 不匹配 →
+ * 残片原样留下（`stripAnsi()` 也不吃它）。所以必须先删完整 OSC、再删尾部半截 OSC；
+ * 顺序不能反（反了完整 OSC 的 BEL 之前那段也会被 `[\s\S]*$` 一起吞掉）。
+ *
  * @param {string} text
  * @returns {string}
  */
@@ -615,6 +623,8 @@ export function stripCmdTerminalNoise(text) {
   if (typeof text !== "string" || text.length === 0) return "";
   return text
     .replace(/\u001b\](?:[^\u0007\u001b]*)(?:\u0007|\u001b\\)/g, "")
+    // 被切断的半截 OSC：切点在 afterStart 里，它后面已经没有内容 → 只可能是尾部。
+    .replace(/\u001b\][\s\S]*$/g, "")
     // 光标定位（H / f）→ 换行：它语义上就是「跳到另一行」的开头。
     .replace(/\u001b\[\d+;\d*[Hf]/g, "\n")
     // 其余 CSI（含 `ESC [57X`、`ESC [?25h` 这类 stripAnsi 不认的）照旧删。

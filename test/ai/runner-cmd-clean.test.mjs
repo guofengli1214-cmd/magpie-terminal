@@ -18,7 +18,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { cleanCmdOutput, stripCmdTerminalNoise, stripTerminalNoise } from "../../src/ai/runner.mjs";
+import { cleanCmdOutput, splitBuffer, stripCmdTerminalNoise, stripTerminalNoise } from "../../src/ai/runner.mjs";
 
 const S = "__MT_S_a1b2c3d4e5f6__";
 const E = "__MT_E_a1b2c3d4e5f6__";
@@ -167,5 +167,65 @@ test("10. cleanCmdOutput：提示符残片只在后面跟回显/标记时才丢�
   assert.equal(cleanCmdOutput("4>echo __MT_S_a1b2__", { echoLines: ["echo __MT_S_a1b2__"] }), "");
   // 后面是真输出 → 一个字节都不许丢。
   assert.equal(cleanCmdOutput("4>REAL_OUTPUT", { echoLines: [] }), "4>REAL_OUTPUT");
+});
+
+// ---------------------------------------------------------------------------
+// R3B：cmd 输出尾部漏 conhost 标题残片（被切断的半截 OSC）。
+//
+// 漏网路径（主审人真 PTY 复现）：cmd 把提交的命令写进**窗口标题**
+//   `ESC ] 0 ; C:\Windows\system32\conhost.exe - call  echo __MT_E_x__[0] BEL`
+// 这段标题里含着结束标记的完整文本 → `splitBuffer()` 取 endMark 的**最后一次**匹配时
+// 正好落在 OSC 内部 → 输出从 OSC 中间被切断 → 半截 OSC 没有 BEL，完整-OSC 正则不匹配。
+// 所以这里必须**先 split 再剥噪**（Bug 就藏在这个顺序里）。
+// ---------------------------------------------------------------------------
+
+// 主审人用真 PTY 抓的原始字节（.dispatch/0.5.0/verify3/probe-raw-osc.json 同源）。
+const OSC_S = "__MT_S_aaaaaaaaaaaa__";
+const OSC_E = "__MT_E_bbbbbbbbbbbb__";
+const OSC_RAW =
+  "\u001b[?25lver >nul\u001b[6;1H24384@NING C:\\Users\\24384>echo " + OSC_S + "\r\n" + OSC_S +
+  "\u001b[9;1H24384@NING C:\\Users\\24384>echo RAW_ONE\r\nRAW_ONE" +
+  "\u001b[12;1H24384@NING C:\\Users\\24384>call echo " + OSC_E + "[%ERRORLEVEL%]\r\n" + OSC_E + "[0]" +
+  "\u001b[15;1H24384@NING C:\\Users\\24384>\u001b]0;C:\\Windows\\system32\\conhost.exe - call  echo " + OSC_E + "[0]\u0007\u001b[?25h";
+const OSC_ECHO_LINES = [
+  "ver >nul",
+  "echo " + OSC_S,
+  "echo RAW_ONE",
+  "call echo " + OSC_E + "[%ERRORLEVEL%]",
+];
+
+test("11. R3B 回归：真 PTY 夹具先 splitBuffer 再剥噪，必须逐字等于 RAW_ONE", () => {
+  const split = splitBuffer(OSC_RAW, OSC_S, OSC_E);
+  assert.equal(split.finished, true, "夹具必须能切完");
+  assert.equal(split.exitCode, 0, `退出码必须是 0：${split.exitCode}`);
+  // 前提：切割点确实落在 OSC 内部（否则这条就不是 Bug 的回归了）。
+  assert.equal(split.output.includes("conhost.exe"), true, "夹具必须复现「切在 OSC 标题内部」");
+  const out = cleanCmdOutput(stripCmdTerminalNoise(split.output), { echoLines: OSC_ECHO_LINES });
+  assert.equal(out, "RAW_ONE", `半截 OSC 残片必须剥干净：${JSON.stringify(out)}`);
+});
+
+test("12. stripCmdTerminalNoise：没有终止符的半截 OSC 从 ESC ] 一路删到末尾", () => {
+  const out = stripCmdTerminalNoise("OUT\u001b]0;C:\\Windows\\system32\\conhost.exe - call  echo");
+  assert.equal(out, "OUT", `半截 OSC 必须整段删掉：${JSON.stringify(out)}`);
+  assert.equal(/conhost/i.test(out), false, "conhost 残留");
+  assert.equal(out.includes("\u001b"), false, "ESC 残留");
+});
+
+test("13. stripCmdTerminalNoise：完整 OSC（带 BEL）不回归", () => {
+  assert.equal(stripCmdTerminalNoise("OUT\u001b]0;title\u0007END"), "OUTEND");
+  // 完整 OSC 后面还有内容 → 新增的「半截」正则不许把它一起吞掉。
+  assert.equal(
+    stripCmdTerminalNoise("A\u001b]0;C:\\conhost.exe - echo X\u0007B\u001b]0;tail-overflow"),
+    "AB",
+  );
+});
+
+test("14. R3B 端到端形态：cleanCommand 结果不含 conhost / ESC，且真输出还在", () => {
+  const out = cleanCmdOutput(stripCmdTerminalNoise(splitBuffer(OSC_RAW, OSC_S, OSC_E).output), {
+    echoLines: OSC_ECHO_LINES,
+  });
+  assert.equal(/conhost/i.test(out), false, `conhost 残片漏出来了：${JSON.stringify(out)}`);
+  assert.equal(out.includes("RAW_ONE"), true, `真输出丢了：${JSON.stringify(out)}`);
+  assert.equal(out.includes("\u001b"), false, `ESC 残留：${JSON.stringify(out)}`);
 });
 
