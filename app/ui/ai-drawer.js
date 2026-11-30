@@ -1215,8 +1215,15 @@ export default function createAiDrawer(elements) {
     if (approval.command) {
       card.appendChild(el("code", { "data-role": "agent-step-cmd", className: "approval-cmd" }, approval.command));
     }
+    if (!approval.command && approval.path) {
+      card.appendChild(el("div", { className: "approval-path" }, `文件：${approval.path}`));
+    }
     if (approval.why) {
       card.appendChild(el("p", { className: "approval-why" }, approval.why));
+    }
+    // 0.5.0 缺陷 X：改文件的确认卡，确认前就要看到每一行增删（需求 8 原话）。
+    if (approval.diff) {
+      card.appendChild(buildDiffBlock(approval.diff));
     }
     // TASK-FIX17-J R5：审阅的一句话依据（为什么它认为符合/不符合你的意图）。
     // 没有就不画 —— 老服务端发的帧没有这个字段，不许因此多出一行空行。

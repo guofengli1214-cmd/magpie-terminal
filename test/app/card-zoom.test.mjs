@@ -151,6 +151,8 @@ test("需求9：buildZoomButton 定义 1 处、被命令卡与确认卡各调 1 
     DRAWER_CODE.indexOf("function buildReasoningBlock(turn, index) {"),
   );
   assert.ok(approval.includes("buildZoomButton("), "确认卡必须能给用户放大看完整命令");
+  assert.ok(approval.includes("buildDiffBlock(approval.diff)"), "改文件确认卡必须在卡片里就画 diff（确认前）");
+  assert.ok(approval.includes("approval.path"), "改文件确认卡要显示文件路径");
 });
 
 /* ---------------------------------------------------------------- 3. buildDiffBlock 真跑 */

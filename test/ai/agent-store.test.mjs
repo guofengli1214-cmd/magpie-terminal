@@ -314,6 +314,68 @@ test("newDraft：再点「新会话」不覆盖当前会话的历史", () => {
   assert.equal(store.getSnapshot().turns[0].summary, "旧回答");
 });
 
+test("缺陷X：onApproval 把改文件确认卡的 kind/path/diff 原样带进 pendingApprovals（并同步 step）", () => {
+  const { store } = makeStore();
+  local(store, "pty-a");
+  store.beginRun({ requestId: "r1", question: "改一行" });
+  store.onStart({ requestId: "r1", taskId: "t1", sessionId: "s-1", round: 1 });
+  // 步骤节点来自 agent.step 帧（onApproval 本身不造节点），先把它建出来再验同步。
+  store.onStep({
+    requestId: "r1",
+    taskId: "t1",
+    sessionId: "s-1",
+    stepId: "st1",
+    index: 1,
+    kind: "edit",
+    status: "running",
+    command: "C:/tmp/a.txt",
+  });
+  const diff = {
+    hunks: [
+      { op: "del", text: "旧" },
+      { op: "add", text: "新" },
+    ],
+    added: 1,
+    removed: 1,
+    truncated: false,
+  };
+  store.onApproval({
+    requestId: "r1",
+    taskId: "t1",
+    sessionId: "s-1",
+    stepId: "st1",
+    approvalId: "ae1",
+    kind: "edit",
+    path: "C:/tmp/a.txt",
+    diff,
+    command: "",
+    why: "改一行",
+    risk: "caution",
+  });
+  const snapshot = store.getSnapshot();
+  const item = snapshot.sessionPending[0];
+  assert.equal(item.kind, "edit");
+  assert.equal(item.path, "C:/tmp/a.txt");
+  assert.deepEqual(item.diff, diff);
+  const step = snapshot.steps.find((s) => s.stepId === "st1");
+  assert.equal(step.kind, "edit");
+  assert.equal(step.editPath, "C:/tmp/a.txt");
+  assert.deepEqual(step.diff, diff);
+  // 老帧没有这三字段：不许造值（kind 回落 command，path/diff 为 null）。
+  store.onApproval({
+    requestId: "r1",
+    taskId: "t1",
+    sessionId: "s-1",
+    stepId: "st2",
+    approvalId: "ae2",
+    command: "ls",
+  });
+  const old = store.getSnapshot().sessionPending.find((a) => a.approvalId === "ae2");
+  assert.equal(old.kind, "command");
+  assert.equal(old.path, null);
+  assert.equal(old.diff, null);
+});
+
 // ---------------------------------------------------------------- TASK-FIX17-H R3
 //
 // approval 帧新增 reviewReason / reviewHit：risk=null 时前端靠它们说人话，
