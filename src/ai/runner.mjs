@@ -984,9 +984,21 @@ export function createCommandRunner(opts = {}) {
         userText: "这个终端里还有一条命令没跑完，等它结束。",
       };
     }
+    // 0.5.0-R3C：先占位再 await。忙检查与 active.set 之间只要隔一个 await，
+    // 两条并发 run() 就会都通过检查、都往同一个 PTY 写载荷，输出互相串台。
+    // 占位必须早于 probe()；下面每个提前返回的分支都要显式释放。
+    //
+    // 为什么真的会并发：AI SDK 在**一个 step 里可以返回多个 tool call 并默认并发执行**
+    //（`tools: { run_command, edit_file }` 两处接线在 src/ai/agent.mjs），模型只要一步
+    // 给出两条 `run_command` 就会同时进到这里 —— 不是只有探针才碰得到的边角。
+    //
+    // 这里的 startedAt 只是「排队 / 探测开始」的时刻，仅用于排障；
+    // durationMs 用下面真正写载荷时那个局部 startedAt，两者不许混成一个变量。
+    active.set(sessionId, { command, startedAt: Date.now(), reserved: true });
 
     const registry = registryFor(sessionId);
     if (!registry || (typeof registry.get === "function" && !registry.get(sessionId))) {
+      active.delete(sessionId);
       return {
         ok: false,
         code: "SESSION_GONE",
@@ -997,8 +1009,17 @@ export function createCommandRunner(opts = {}) {
       };
     }
 
-    const supported = await probe(sessionId);
+    let supported = false;
+    try {
+      supported = await probe(sessionId);
+    } catch (err) {
+      // 探测自己抛错也是一条退出路径：不释放占位会让这个会话永久卡在 BUSY_SESSION。
+      active.delete(sessionId);
+      throw err;
+    }
     if (!supported) {
+      // 探测失败也必须释放占位，否则这个会话会永久卡在 BUSY_SESSION。
+      active.delete(sessionId);
       return {
         ok: false,
         code: "EXEC_UNSUPPORTED",
@@ -1205,7 +1226,8 @@ export function createCommandRunner(opts = {}) {
         }
       };
 
-      active.set(sessionId, { command, startedAt });
+      // 占位已经在忙检查之后、probe() 之前就 set 过了（0.5.0-R3C）；
+      // 这里只挂监听，不再重复占位。释放由 cleanup() 里的 active.delete 负责。
       const detach = attach(sessionId, onOutput);
 
       totalTimer = setTimeout(() => {
