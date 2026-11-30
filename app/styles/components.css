@@ -4899,28 +4899,34 @@ html[data-files-open="true"] .command-orb {
 /* =====================================================================
  * 气泡列（0.4.0 需求 4/5：抽屉收起时 AI 过程贴终端右侧显示）
  *
- * 一条铁律：**只允许追加**，不许改上面任何一行。本段选择器以
- * `.agent-bubbles` / `.agent-bubble` / `.bubble-` 开头（只有三条定位/隐藏规则例外：
- * `html[data-files-open="true"]`、`[data-role="app"][data-ai-open="true"]`、
- * `[data-role="main"]:has(...)`，它们只以「后代 .agent-bubbles」结尾，不命中其它元素）。
+ * 0.5.0 前端·气泡重写：交互按用户定稿的原话改了口径 ——
+ *   「鼠标不放过去只展示消息类型，不用展示内容，鼠标放过去展示所有信息，
+ *     包括卡片，确认卡，等等等等展示完整的信息，还有用户操作起来一定要感到顺滑」。
+ * 所以本段的前提和下面这些声明一起重写（0.4.0 的 60% 宽度、三行裁剪、整列不接鼠标
+ * 全部作废）：
  *
- * 几何：
- *   挂在 `[data-role="main"]` 内的挂载点里、position:absolute + right:16px
+ * 收起态（鼠标不在气泡列上）：每条气泡只露「谁说的 + 类型标签 + 状态符号」，
+ *   正文 `.bubble-body` 整块 display:none（一个字正文都不露），高度约 18–22px。
+ * 展开态（`:hover` / `:focus-within`）：先展开正文，再显示完整信息 —— 命令全文、
+ *   Markdown 正文、diff 卡、审阅角标与自动放行理由、确认卡的「执行 / 跳过」。
+ *
+ * 顺滑的三条硬约束（别改回去）：
+ *   1. **全段不许出现宽高过渡与关键帧动画**：宽高动画是反模式，
+ *      25% ↔ 45% 必须瞬间切换（带过渡就会来回闪）。
+ *   2. **整列接鼠标**（不是穿透）：鼠标落在气泡之间的 gap 里仍然算「在列上」，
+ *      不会因为丢了 :hover 而缩回去。气泡自己也接鼠标。
+ *   3. **没有最小宽度**：静止宽就是四分之一终端宽，不靠它撑。
+ *
+ * 几何：挂在 `[data-role="main"]` 内的挂载点里、position:absolute + right:16px
  *   → 贴**终端区**右侧；`.main` 本身就是定位上下文（position:relative）
  *   且 `overflow:clip`，所以气泡列既不会越出终端区、也撑不出滚动条。
  *   bottom = 16px + 38px（悬浮球高）+ 10px → 正好落在球的上方，不压球。
  *   文件面板展开时整体上移 `var(--file-panel-h)`（由 file-panel.js 写在 :root）。
  *   抽屉展开 / 终端空态 / 没有可看的内容时整列隐藏。
  *
- * 宽度是硬要求：静止 25%（四分之一终端宽，不挡终端正文），只有鼠标移上去或
- * 键盘焦点进来才放大到 60%；**不许**用 min-width 把它撑超过 25%。
- * 正文默认只给三行（-webkit-line-clamp），展开时才看全文 —— 需求 5 的「收起」。
- *
- * 交互口径：整列 pointer-events:none，只有气泡自己 auto —— 空白区不吞终端的点击。
- *
  * 颜色全部走变量 + color-mix 半透明（本段不许出现任何颜色字面量）：
  *   底色 --term-panel-solid / 边框 --term-line-3 / 人的话 --term-selection + --term-focus /
- *   确认 --term-warn / 出错 --term-danger / 成功 --term-ok / 文字 --term-fg--term-fg-2--term-muted。
+ *   确认 --term-warn / 出错 --term-danger / 成功 --term-ok / 文字 --term-fg / --term-fg-2 / --term-muted。
  * ===================================================================== */
 
 .agent-bubbles {
@@ -4932,17 +4938,20 @@ html[data-files-open="true"] .command-orb {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 6px;
+  gap: 4px;
   width: 25%;
   max-height: calc(100% - 110px);
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 2px;
-  pointer-events: none;
-  transition: width 0.14s ease;
+  pointer-events: auto;
 }
+/* 展开：瞬间变宽（45%），没有过渡所以不闪；缝隙里的鼠标也算「在列上」。 */
 .agent-bubbles:hover,
-.agent-bubbles:focus-within { width: 60%; }
+.agent-bubbles:focus-within {
+  width: 45%;
+  max-height: calc(100% - 110px);
+}
 html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 224px) + 16px + 38px + 10px); }
 [data-role="app"][data-ai-open="true"] .agent-bubbles,
 [data-role="main"]:has(> .terminal-empty:not([hidden])) .agent-bubbles,
@@ -4957,11 +4966,15 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
   background: color-mix(in srgb, var(--term-panel-solid) 78%, transparent);
   -webkit-backdrop-filter: blur(6px);
   backdrop-filter: blur(6px);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.55;
   color: var(--term-fg-2);
   pointer-events: auto;
   overflow-wrap: anywhere;
+  /* 单条太长时自己滚，不把整列顶出可视区。 */
+  max-height: 56vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .agent-bubble[data-kind="human"] {
   background: color-mix(in srgb, var(--term-selection) 72%, transparent);
@@ -4976,40 +4989,172 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
 .agent-bubble[data-status="done"] .bubble-glyph { color: var(--term-ok); }
 .agent-bubble[data-status="awaiting"] .bubble-glyph { color: var(--term-warn); }
 
+/* 气泡头就是「收起态的全部内容」：谁说的 + 状态符号 + 类型标签。 */
 .bubble-head {
   display: flex;
   align-items: center;
-  gap: 4px;
-  margin-bottom: 2px;
+  gap: 6px;
+  min-height: 18px;
   color: var(--term-muted);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
 }
-.bubble-who { color: var(--term-dim); }
+/* 类型标签已经自带说话人（「AI · 命令」/「你」），who 再显示一遍就成了
+   「AI · AI · 命令」。who 仍按契约留在 DOM 里，视觉上让位给 tag。 */
+.bubble-who { display: none; }
 .bubble-glyph { font-family: var(--term-mono); }
 .bubble-tag { color: var(--term-warn); font-weight: 600; }
+.agent-bubble[data-kind="human"] .bubble-tag { color: var(--term-fg); }
+.agent-bubble[data-kind="error"] .bubble-tag { color: var(--term-danger); }
+
 .bubble-body {
   margin: 0;
   white-space: pre-wrap;
 }
-/* 收起：只给三行，鼠标移到气泡列上才展开全文（需求 5）。 */
-.agent-bubbles:not(:hover):not(:focus-within) .bubble-body {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
+.bubble-command {
+  margin: 0 0 4px;
+  font-family: var(--term-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  color: var(--term-fg);
 }
-.bubble-actions { display: flex; gap: 4px; margin-top: 5px; }
+.bubble-text {
+  margin: 0;
+  white-space: pre-wrap;
+  color: var(--term-fg-2);
+}
+
+/* 收起态：正文与操作按钮一个字都不露（需求原话「只展示消息类型」）。 */
+.agent-bubbles:not(:hover):not(:focus-within) .bubble-body { display: none; }
+.agent-bubbles:not(:hover):not(:focus-within) .bubble-actions { display: none; }
+.agent-bubbles:not(:hover):not(:focus-within) .agent-bubble { padding: 3px 8px; }
+
+/* 展开态：display:block 显式打开正文（范围比收起态那条大，写在后面对冲不掉也不影响）。 */
+.agent-bubbles:hover .bubble-body,
+.agent-bubbles:focus-within .bubble-body { display: block; }
+
+.bubble-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
 .bubble-btn {
-  padding: 2px 8px;
-  border-radius: 5px;
+  min-height: 32px;
+  padding: 6px 14px;
+  border-radius: 6px;
   border: 1px solid var(--term-line-3);
   background: var(--term-panel-2);
   color: var(--term-fg-2);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   cursor: pointer;
 }
 .bubble-btn:hover { background: var(--term-raise); color: var(--term-fg); }
-.bubble-btn[data-role="bubble-approve"] { border-color: color-mix(in srgb, var(--term-ok) 50%, transparent); color: var(--term-ok); }
+[data-role="bubble-approve"] {
+  border-color: color-mix(in srgb, var(--term-ok) 50%, transparent);
+  color: var(--term-ok);
+}
+
+/* 审阅角标 / 自动放行理由：一句话，四态只用颜色区分（data-review = safe / caution / danger / none，
+   与 toReviewView().risk 的四态一一对应）。 */
+.bubble-review {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--term-muted);
+}
+.bubble-review[data-review="safe"] { color: var(--term-ok); }
+.bubble-review[data-review="caution"] { color: var(--term-warn); }
+.bubble-review[data-review="danger"] { color: var(--term-danger); }
+.bubble-review[data-review="none"] { color: var(--term-dim); }
+
+/* 确认卡里的补充行（为什么问你 / 审阅判断 / 可回退与审核 AI）。 */
+.bubble-note {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--term-fg-2);
+  white-space: pre-wrap;
+}
+.bubble-meta {
+  margin: 4px 0 0;
+  font-size: 10.5px;
+  color: var(--term-dim);
+}
+
+/* diff 卡（渲染器仍是抽屉的 buildDiffBlock，这里只给一块等宽区域）。 */
+.bubble-diff {
+  margin-top: 6px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--term-line-3) 60%, transparent);
+  background: color-mix(in srgb, var(--term-panel-2) 70%, transparent);
+  font-family: var(--term-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+}
+.bubble-diff-sum {
+  padding: 3px 6px;
+  font-size: 11px;
+  color: var(--term-muted);
+  cursor: pointer;
+}
+.bubble-diff .agent-diff,
+.bubble-diff .diff-body {
+  margin: 0;
+  padding: 0 6px 4px;
+  white-space: pre-wrap;
+  color: var(--term-fg-2);
+}
+.bubble-diff .diff-head {
+  display: flex;
+  gap: 6px;
+  padding: 0 6px 2px;
+  font-size: 11px;
+}
+
+/* Markdown 正文（renderMarkdown 的安全 HTML；渲染不可用时是纯文本）。 */
+.bubble-md {
+  margin: 0;
+  white-space: normal;
+  color: var(--term-fg-2);
+}
+.bubble-md p { margin: 0 0 4px; white-space: pre-wrap; }
+.bubble-md p:last-child { margin-bottom: 0; }
+.bubble-md code {
+  font-family: var(--term-mono);
+  font-size: 11.5px;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--term-panel-2) 80%, transparent);
+  color: var(--term-fg);
+}
+.bubble-md pre {
+  margin: 4px 0;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--term-panel-2) 80%, transparent);
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+.bubble-md pre code { padding: 0; background: none; }
+.bubble-md ul,
+.bubble-md ol { margin: 0 0 4px; padding-left: 18px; }
+.bubble-md li { margin: 0; }
+.bubble-md h1,
+.bubble-md h2,
+.bubble-md h3,
+.bubble-md h4 {
+  margin: 4px 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--term-fg);
+}
+.bubble-md a { color: var(--term-focus); }
+.bubble-md blockquote {
+  margin: 4px 0;
+  padding-left: 8px;
+  border-left: 2px solid color-mix(in srgb, var(--term-line-3) 70%, transparent);
+  color: var(--term-muted);
+}

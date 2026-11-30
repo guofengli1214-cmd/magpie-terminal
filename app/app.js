@@ -1724,7 +1724,25 @@ function init() {
         const r = root.getBoundingClientRect();
         const m = main.getBoundingClientRect();
         const cs = getComputedStyle(root);
-        return { visible: root.dataset.visible, width: r.width, mainWidth: m.width, right: r.right, bottom: r.bottom, mainBottom: m.bottom, display: cs.display };
+        // 0.5.0：气泡重写的验收探针。收起态只给「类型」，悬停才有正文，
+        // 所以这里要能看到头高、正文有没有露出来、整列有没有过渡、以及滚动位置。
+        const heads = [...root.querySelectorAll(".bubble-head")].slice(0, 3);
+        const bodies = [...root.querySelectorAll(".bubble-body")].slice(0, 3);
+        return {
+          visible: root.dataset.visible,
+          width: r.width,
+          mainWidth: m.width,
+          right: r.right,
+          bottom: r.bottom,
+          mainBottom: m.bottom,
+          display: cs.display,
+          bubbleCount: root.children.length,
+          headHeights: heads.map((node) => node.offsetHeight),
+          bodyVisible: bodies.map((node) => getComputedStyle(node).display !== "none"),
+          hasTransition: cs.transitionDuration,
+          scrollTop: root.scrollTop,
+          scrollHeight: root.scrollHeight,
+        };
       },
     },
   });
