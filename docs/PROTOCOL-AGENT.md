@@ -262,6 +262,7 @@ export function buildCmdPayload(command, startMark, endMark) {
     .map(fixCmdLine)          // 逐行预处理，见 §4.4.2
     .join("\r");
   return [
+    "ver >nul",               // 退出码清零，见下表第一行
     `echo ${startMark}`,
     body,
     `call echo ${endMark}[%ERRORLEVEL%]`,
@@ -269,19 +270,71 @@ export function buildCmdPayload(command, startMark, endMark) {
 }
 ```
 
+四个片段用 **CR** 连接（**三个**是 0.5.0-R3 的新形状）。
+
 为什么这样：
 
 | 点 | 说明 |
 |---|---|
 | 没有 `printf` / `$?` | cmd 只有内建 `echo`；退出码用 `%ERRORLEVEL%` |
+| **首行必须是 `ver >nul`** | **cmd 的内建命令（`echo` / `dir` / `set` / `cd`）不会回写 ERRORLEVEL**，只有真跑一条会写退出码的命令才会变。所以 (a) 会话刚建好时 `probe()` 依次试 bash 的 `printf` 和 PowerShell 的 `Write-Output`（cmd 下都报「不是内部或外部命令」→ **ERRORLEVEL=9009**），最后 cmd 的 `echo __MT_PROBE_…__ok` 成功却**不归零**，第一条 AI 命令就会误报 9009；(b) 用户在终端里手打错一个字（9009），下一条成功的 `echo` 也会继承 9009。`ver` 是内建命令且**会写 ERRORLEVEL=0**（`cmd /c exit 0` 同样有效，但 `ver` 更轻：不起子进程）。每条命令自带清零点，不再继承任何旧码 |
 | 逐行提交 | 交互式 cmd 是逐行读、逐行执行，多行命令**逐行**发（每行先过 `fixCmdLine()`，见 §4.4.2）；不要用 `( … )` 包（cmd 里含义不同） |
 | **必须 `call echo`** | `call` 让 `%ERRORLEVEL%` 做**二次展开**，拿到上一条命令刚写入的**新鲜**退出码；普通 `echo` 拿到的是整批行被解析时的旧值（实测 `cmd /c exit 3` 之后 `echo` 报 0、`call echo` 报 3） |
 | **标记后面跟 `[数字]`** | 格式是 `<endMark>[N]`。PTY 会把这一行回显出来（回显里是字面量 `%ERRORLEVEL%`），加中括号才能把「回显」和「真结果」分开（§4.2） |
 | 不加 `2>&1` | cmd 的重定向语义与 bash 不同，保持与用户手打一致 |
 
+§4.4.2 的 `fixCmdLine()` 读 stdin 名单是 **`pause` / `set /p` / `choice` / `timeout /t` / `more`**
+（0.5.0-R3 补上了 `more`）：裸 `more` 无参数读 stdin，会吃掉后面的结束标记行 → endMark
+永不出现 → 撞总超时，**而且之后同一会话的每条命令都超时**（真 PTY 实测
+`verify2/artifacts/probe-more-wedge.json`：afterMore_1 / afterMore_2 / 恢复 `q` 后 / 单次
+Ctrl+C 后全是 EXEC_TIMEOUT，只有第二次 Ctrl+C 才救回来）。改写成 `more <nul` 后实测
+`more <nul & echo A_AFTER` exit 0 / 193ms，连测 6 轮全绿（`.dispatch/0.5.0/r3/probe-more4.json`）。
+`more` 带文件名时不读 stdin，加 `<nul` 也无害（实测 exit 0 / 62ms），所以不为它写特例。
+
 结束标记格式与 bash / PowerShell 分支**不同**（cmd 是 `<endMark>[N]`，那两个是 `<endMark>N`），
 §4.2 的 `splitBuffer()` 两种都认。
-输出**不做** PowerShell 那套清洗（`stripTerminalNoise` / `cleanPowerShellOutput`），走与 bash 相同的处理。
+
+#### 4.1-cmd 输出清洗（`stripTerminalNoise()` + `cleanCmdOutput()`）
+
+与 PowerShell 分支一样，settle() 里 cmd 分支**先过 `stripCmdTerminalNoise()` 再 `stripAnsi()`，
+最后过 `cleanCmdOutput()`**，再 `truncateOutput()`。bash 分支不走这两步（输出必须逐字节不变）。
+
+为什么 cmd 要用**另写一个** `stripCmdTerminalNoise()` 而不是复用 PowerShell 的
+`stripTerminalNoise()`：两者唯一差别是**光标定位串（`ESC [<row>;<col>H`）换成换行**
+（PowerShell 版是直接删）。cmd 每画一条新行前会先发光标定位，直接删会把**新画的提示符
+就绪粘到上一行尾巴上**：
+
+```
+FIRST\u001b[15;1H24384@WIN-PC C:\…>   ──直接删──▶  FIRST24384@WIN-PC C:\…>
+```
+
+那样提示符就再也回不到行首，而左半的 `FIRST` 是**真输出**：任何「行中提示符」正则都会
+把 `FIRST` 当用户名吃掉（本卡真 PTY 探针 P1 实测，改了两版都不对）。换成换行后行边界
+与光标移动语义一致：提示符回到行首（`cleanCmdOutput()` 第 2 条能删），`FIRST` 留在自己
+那一行（真 PTY 实测 `dir` 的 170 行输出与原文**逐字全等**）。
+
+为什么必须剥：cmd 会话的 PTY 输出里混着 conhost 窗口标题的 OSC 噪声
+`ESC ] 0 ; C:\Windows\system32\conhost.exe - <整段历史命令> BEL`。真 PTY 实测
+（`verify2/artifacts/probe-conhost-noise.json`）：同一会话连跑 15 条 `echo`，单条 output
+从 **214 字节涨到 917 字节**、最长一行 **96→283 字符**，把 4000 字符的输出预算全占了。
+（本卡终验再加 10 条：清洗后长度稳定在 14 字节，不累积。）
+
+`cleanCmdOutput(text, { echoLines })` 的规则（`echoLines` = 本次写进 PTY 的 payload 按 `\r` 拆开）：
+
+1. 删掉 `echoLines` 里出现过的行（**逐字全等**、去空白后比较）。不能用 PowerShell 那套
+   「前缀/后缀/全等」碎片判定：`echo PING_DONE` 的回显与真输出 `PING_DONE` 正是后缀关系，
+   那套会把真输出误删。
+2. 删掉**行首**的提示符（`^\s*[A-Za-z0-9_.\-]+@[A-Za-z0-9_.\-]+\s+[A-Za-z]:\\[^>]*>`）。
+   不做「行中提示符」：`stripCmdTerminalNoise()` 已把光标定位换成换行，提示符本来就在行首；
+   而真输出粘上提示符时（`FIRST24384`）前缀无法区分「真输出」与「用户名」，
+   那样做会把真输出吃掉。
+3. 删掉纯结束标记行 `^__MT_E_[0-9a-f]+__\[-?\d+\]$` 与起点标记行 `^__MT_S_[0-9a-f]+__$`。
+4. 删掉「提示符残片 + 回显」形态的行（`4>echo __MT_S_x__`）：cmd 先把提示符前半截刷出来、
+   再发一次光标定位重画整条，所以我们可能只接到尾巴 `4>`。只在 `>` 后面紧接的整段正好是
+   回显/标记行时丢（否则保留，它可能是真输出）。
+
+**真实输出一个字节都不能丢**：`echo NOISE_SAMPLE` 清洗后必须是 `NOISE_SAMPLE`，`dir` 的
+多行输出连**空行**都保留（只削掉整段头尾的空行）。
 
 ### 4.2 切分（**这里有个必须处理的坑**）
 
@@ -353,6 +406,11 @@ export function buildCmdProbePayload(nonce) {
 所以 `probe()` 改**依次试候选家族**（`familyCandidates()`）：
 
 1. 第一支是 `shellFamilyOf(shellName)` 猜出来的；其余按固定顺序 `bash → powershell → cmd` 补齐（去重）。
+   试错本身会在远端留下副作用：bash 的 `printf` 与 PowerShell 的 `Write-Output` 在 cmd 下
+   都是「不是内部或外部命令」→ **ERRORLEVEL=9009**，而最后试成的 cmd `echo` 是内建命令、
+   **不归零**。所以 §4.1-cmd 的载荷首行必须是 `ver >nul`（cmd 内建且会写 ERRORLEVEL=0）：
+   **首条命令不再误报 9009**（探测残留的旧码在命令开头就被清零），同理也不再继承
+   用户手打错留下的失败码。
 2. **每支超时上限 5000ms**；整轮总预算不超过 `min(timeoutMs, 12000)`。
 3. 任一支在输出里读到自己的 `__MT_PROBE_<nonce>__ok` → 记 `families.set(sessionId, family)`、`capabilities.set(sessionId, "ok")`，立即返回 `true`。
 4. 全部失败 → `capabilities.set(sessionId, "unsupported")`，记 `EXEC_UNSUPPORTED`（文案不变），返回 `false`。

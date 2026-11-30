@@ -270,8 +270,24 @@ function splitCmdSegments(line) {
 /** `timeout /t N …`（cmd 的等待命令，会读控制台输入）。 */
 const CMD_TIMEOUT_RE = /^\s*timeout\s+\/t\s+(\d+)\b([^&|]*)$/i;
 
-/** 会读 stdin 的 cmd 段（这些段后面要追加 `<nul`，否则它们会吃掉后续行）。 */
-const CMD_STDIN_READERS = [/^\s*pause\b/i, /^\s*set\s+\/p\s/i, /^\s*choice\b/i];
+/**
+ * 会读 stdin 的 cmd 段（这些段后面要追加 `<nul`，否则它们会吃掉后续行）。
+ *
+ * `more` 是 D1 原始清单点名的第 5 个（0.5.0-R3 补漏）：裸 `more` 无参数读 stdin，
+ * 会吃掉后面的结束标记行 → endMark 永不出现 → 撞总超时；**更糟的是之后同一会话的
+ * 每条命令都超时**（真 PTY 实测 `verify2/artifacts/probe-more-wedge.json`：
+ * afterMore_1 / afterMore_2 / 恢复 `q` 后 / 单次 Ctrl+C 后全是 EXEC_TIMEOUT，
+ * 只有第二次 Ctrl+C 才救回来）。加上 `<nul` 后实测 `more <nul & echo A_AFTER`
+ * exit 0 / 193ms，连测 6 轮 12/12 无卡死（`.dispatch/0.5.0/r3/probe-more4.json`）。
+ * `more` 带文件名时不读 stdin，加 `<nul` 也无害（实测 exit 0 / 62ms）——
+ * 不为它写特例判断，保持规则简单。
+ */
+const CMD_STDIN_READERS = [
+  /^\s*pause\b/i,
+  /^\s*set\s+\/p\s/i,
+  /^\s*choice\b/i,
+  /^\s*more\b/i,
+];
 
 /** 已经有 stdin 重定向（`< file`）的段：用户自己决定了输入，不要动。 */
 const CMD_HAS_STDIN_REDIR = /<\s*(?!&)/;
@@ -330,6 +346,18 @@ export function fixCmdLine(line) {
  *      读 stdin 的命令在这里被改写成不读 stdin 的形式，否则它会吃掉下一行；
  *   3. `call echo <endMark>[%ERRORLEVEL%]` —— 结束标记与退出码。
  *
+ * 第 0 行 `ver >nul` 是**退出码清零**（0.5.0-R3，两条残留缺陷共用这一个修复）：
+ * cmd 的**内建命令**（`echo` / `dir` / `set` / `cd`）不会回写 ERRORLEVEL，
+ * 只有真的执行到一条会写退出码的命令才会变。所以下面两条都会让后面的命令继承旧码：
+ *   - **N1**：会话刚建好时 `probe()` 依次试 bash 的 `printf` / PowerShell 的
+ *     `Write-Output`（cmd 下都报「不是内部或外部命令」→ ERRORLEVEL=9009），
+ *     最后 cmd 的 `echo __MT_PROBE_…__ok` 成功但**不归零** → 第一条 AI 命令误报 9009；
+ *   - **N2**：用户在终端里手打错一个字（9009），下一条成功的 `echo` 继承 9009。
+ * `ver` 是内建命令且**会写 ERRORLEVEL=0**：真 PTY 实测（`.dispatch/0.5.0/r3/
+ * probe-premise.json`）先制造 9009 → `call echo BEFORE=[%ERRORLEVEL%]` 得 `[9009]`
+ * → `ver >nul` → `call echo AFTER_VER=[%ERRORLEVEL%]` 得 `[0]`。
+ * `cmd /c exit 0` 同样有效，但 `ver >nul` 更轻（不起子进程、不回显任何东西）。
+ *
  * 第 3 行三个细节都不能改（全是真 PTY 实测结论，PROTOCOL §4.1-cmd）：
  *   - **必须 `call echo`**：`call` 让 `%ERRORLEVEL%` 做**二次展开**，拿到上一条命令
  *     刚写入的**新鲜**退出码。普通 `echo` 拿到的是整批行被解析时的旧值
@@ -353,6 +381,7 @@ export function buildCmdPayload(command, startMark, endMark) {
     .map(fixCmdLine)
     .join("\r");
   return [
+    "ver >nul", // 退出码清零（N1/N2）：内建命令不回写 ERRORLEVEL，这里先写一个 0
     `echo ${startMark}`,
     body,
     `call echo ${endMark}[%ERRORLEVEL%]`,
@@ -441,6 +470,101 @@ export function cleanPowerShellOutput(text, opts = {}) {
 }
 
 /**
+ * cmd.exe 分支的输出清洗（0.5.0-R3，PROTOCOL §4.1-cmd）。
+ *
+ * 与 PowerShell 分支一样，逐行 CR 提交会让 cmd 把提示符、命令回显和标记行一起吐回来；
+ * 不清掉会把 4000 字符输出预算全花在噪音上。每条规则都是真 PTY 实测出来的：
+ *   - 回显行：cmd 把提交的**每一行**原样回显（包括 `ver >nul`、`echo __MT_S_…__`、
+ *     `call echo __MT_E_…__[%ERRORLEVEL%]`）。
+ *   - conhost 标题的 OSC 噪声：PTY 里混着 `ESC ] 0 ; C:\Windows\system32\conhost.exe
+ *     - <整段历史命令> BEL`。真 PTY 实测（`verify2/artifacts/probe-conhost-noise.json`）：
+ *     同一会话连跑 15 条 `echo`，单条 output 从 **214 字节涨到 917 字节**、最长一行
+ *     96→283 字符。`stripTerminalNoise()` 能剥掉它，但 settle() 之前只对 PowerShell
+ *     分支调（本函数的前置步骤已改成三个家族都剥，bash 除外）。
+ *   - 标记行：起点 / 结束标记自己也会被回显出来。
+ *
+ * 三条规则：
+ *   1. 删掉 `echoLines` 里出现过的行（**逐字匹配，去空白后比较**）。
+ *      用「全等」不用「前缀/后缀」是硬性要求：`echo PING_DONE` 的回显与真输出
+ *      `PING_DONE` 是后缀关系，用 PowerShell 那套碎片判定会把真输出误删。
+ *   2. 删掉**行首**的提示符（`user@host C:\path>`）。cmd 每次重画提示符前会发光标定位串
+ *      `ESC [12;1H`，`stripCmdTerminalNoise()` 把它**换成换行**（不是直接删），所以
+ *      提示符总是回到行首。为什么不做「行中提示符」：真输出粘上提示符时，
+ *      `FIRST24384` 这种前缀无法从正则上区分「真输出 `FIRST`」与「用户名 `24384`」——
+ *      那样做会把 `FIRST` 当用户名删掉（真 PTY 实测，真输出一个字节都不能丢）。
+ *   3. 删掉纯标记行：`__MT_E_<hex>__[<±数字>]` 与 `__MT_S_<hex>__`。
+ *   4. 删掉「提示符残片 + 回显」形态的行（`4>echo __MT_S_x__`）：cmd 先把提示符的前半截
+ *      刷出来、再发一次光标定位重画整条，所以我们可能只接到尾巴 `4>`。只在 `>` 后面
+ *      紧接的整段正好是回显/标记行时丢（否则保留，它可能是真输出）。
+ *
+ * 关键约束：命令的**真实输出一个字节都不能丢**（判定标准：`echo NOISE_SAMPLE`
+ * 清洗后必须是 `NOISE_SAMPLE`；`dir` 的行数与原文一致，除了上面三类 ——
+ * 连真实输出的**空行都保留**，只削掉整段头尾的空行）。
+ *
+ * **只对 cmd 分支调用**，bash 分支的输出一个字节都不许变。
+ *
+ * @param {string} text
+ * @param {{echoLines?: string[]}} [opts] echoLines：本次写进 PTY 的 payload 按 CR 拆开
+ * @returns {string}
+ */
+export function cleanCmdOutput(text, opts = {}) {
+  if (typeof text !== "string" || text.length === 0) return "";
+  const squash = (s) => s.trim().replace(/\s+/g, " ");
+  const echoLines = Array.isArray(opts && opts.echoLines)
+    ? opts.echoLines.map((line) => squash(String(line))).filter((line) => line.length > 0)
+    : [];
+
+  // cmd 的 PTY 输出是 CRLF；统一成 LF 后再逐行处理。
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+  // 2. 提示符（`user@host C:\path>`）。
+  //    **必须两种位置都处理**，因为 cmd 每次重绘提示符前会发 CSI 光标定位
+  //    （`ESC [9;1H`）；`stripTerminalNoise()` 把 CSI 剥掉后提示符就**粘在上一行尾巴上**
+  //    （真 PTY P1 实测：`__MT_S_x__24384@NING C:\…>echo FIRST`）。只认行首会整行漏掉。
+  //      a) 行中的提示符 → 换成换行：它前面是上一行尾巴（真输出/回显），后面是新一行；
+  //      b) 行首的提示符 → 直接删掉（后面如果是真输出就留住）。
+  //    路径部分限在 `[^\n>]` 内：不能跨行贪吃，否则会把真输出当路径吃掉。
+  //    行中那个**不要加左断言**：「前一个字符不是字母」的断言会把
+  //    `FIRST24384@WIN-PC C:\…>` 这种**真输出粘提示符**挡掉。正则扫描本来就是最左优先，
+  //    `user@host` 不会被从 `ser@host` 开始匹配，不需要左断言。
+  const PROMPT_SRC = String.raw`[A-Za-z0-9_.\-]+@[A-Za-z0-9_.\-]+\s+[A-Za-z]:\\[^\n>]*>`;
+  const inlinePrompt = new RegExp(PROMPT_SRC + " ?", "g");
+  const lineStartPrompt = new RegExp(`^[ \t]*${PROMPT_SRC} ?`, "g");
+  const dePrompted = normalized.replace(inlinePrompt, "\n").replace(lineStartPrompt, "");
+
+  // 1. 回显行：逐字（去空白）全等比较。
+  const isEchoLine = (line) => {
+    const key = squash(line);
+    return key.length > 0 && echoLines.includes(key);
+  };
+  // 3. 纯标记行。
+  const isMarkLine = (line) =>
+    /^__MT_E_[0-9a-f]+__\[-?\d+\]$/.test(line.trim()) ||
+    /^__MT_S_[0-9a-f]+__$/.test(line.trim());
+  // 4. 被 CSI 光标定位切碎的提示符尾巴 + 回显（真 PTY 实测 P1：`4>echo __MT_S_x__`）。
+  //    cmd 重画提示符时前半截可能落在上一段输出里，我们只接到尾巴 `4>`。这种行
+  //    后面紧接的整段正好是回显/标记行 → 整行都是包装串噪音。
+  //    前缀限得很窄（**不充许含空格、`:` 与 `\\`**）：真输出里带 `>` 很常见，
+  //    只有「短且不像路径」的残片才允许被整行丢弃。
+  const PARTIAL_PROMPT_RE = /^[^\s>:\\]{1,16}>[ \t]*/;
+
+  const kept = [];
+  for (const rawLine of dePrompted.split("\n")) {
+    if (isMarkLine(rawLine) || isEchoLine(rawLine)) continue;
+    const pp = PARTIAL_PROMPT_RE.exec(rawLine);
+    if (pp) {
+      const rest = rawLine.slice(pp[0].length);
+      if (rest !== "" && (isEchoLine(rest) || isMarkLine(rest))) continue;
+    }
+    // 真实输出的**空行也保留**（`dir` 的分段空行是输出的一部分，丢行就是丢字节）；
+    // 其余空白一律不动（行尾 CR 已在归一化里处理过）。
+    kept.push(rawLine);
+  }
+  // 只削掉整体头尾的空行（标记行删掉后会在两端留下空白），中间的一行不动。
+  return kept.join("\n").replace(/^\n+/, "").replace(/\n+$/, "");
+}
+
+/**
  * 剥掉 OSC 序列（`ESC ] … BEL` / `ESC ] … ESC \\`）与 stripAnsi 漏掉的其余 CSI。
  *
  * 为什么必须单独剥：
@@ -449,8 +573,10 @@ export function cleanPowerShellOutput(text, opts = {}) {
  *      `ile://NING/C:/…` 这种残渣（真 PTY 实测）。
  *   2. 同一个正则不认 `ESC [57X` 这类以 `X` / `@` 结尾的 CSI，PSReadLine 重绘
  *      经常发，不剥会在输出里留随机字母。
- * **只对 PowerShell 分支用**：bash 分支的输出必须逐字节不变（那是既有测试锁定的
- * 行为，与本卡无关）。
+ * **不对 bash 分支用**：bash 分支的输出必须逐字节不变（那是既有测试锁定的
+ * 行为，与本卡无关）。PowerShell 与 cmd 两个分支都要用 —— cmd 会话的 PTY 输出里
+ * 混着 `ESC ] 0 ; C:\Windows\system32\conhost.exe - <整段历史命令> BEL`
+ * （0.5.0-R3 N5：同一会话连跑 15 条 `echo`，单条 output 从 214 字节涨到 917 字节）。
  *
  * @param {string} text
  * @returns {string}
@@ -459,6 +585,39 @@ export function stripTerminalNoise(text) {
   if (typeof text !== "string" || text.length === 0) return "";
   return text
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+/**
+ * cmd.exe 分支专用的终端噪声剥离（0.5.0-R3）。
+ *
+ * 与 `stripTerminalNoise()` 的**唯一**差别：**光标定位串（`ESC [<row>;<col>H`）换成
+ * 换行**，而不是直接删掉。
+ *
+ * 为什么必须分开（真 PTY 实测，本卡探针 P1/P2/P10）：cmd 每画一条新行前会先发
+ * `ESC [12;1H` 把光标移到第 12 行第 1 列。`stripTerminalNoise()` 把它删掉后，
+ * **新画的提示符就绪粘在上一行尾巴上**：
+ *
+ *   `...__MT_E_x__[0]\u001b[12;1H24384@WIN-PC C:\…>` → `...__MT_E_x__[0]24384@WIN-PC C:\…>`
+ *   `FIRST\u001b[15;1H24384@WIN-PC C:\…>`  → `FIRST24384@WIN-PC C:\…>`
+ *
+ * 后半例的左半是真输出（`FIRST`），删成一行后**无法再从正则区分**「真输出 FIRST」与
+ * 「用户名 24384」—— 无论怎么调提示符正则，要么漏清洗、要么把真输出吃掉。换成换行后
+ * 行边界与光标移动语义一致：提示符回到行首（`cleanCmdOutput()` 第 2 条能删），
+ * 光标之上的旧内容（如 `FIRST`）也留在自己那一行。
+ *
+ * `stripTerminalNoise()` 本身**不能改**（PowerShell 分支与既有测试都锁定了它的行为）。
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripCmdTerminalNoise(text) {
+  if (typeof text !== "string" || text.length === 0) return "";
+  return text
+    .replace(/\u001b\](?:[^\u0007\u001b]*)(?:\u0007|\u001b\\)/g, "")
+    // 光标定位（H / f）→ 换行：它语义上就是「跳到另一行」的开头。
+    .replace(/\u001b\[\d+;\d*[Hf]/g, "\n")
+    // 其余 CSI（含 `ESC [57X`、`ESC [?25h` 这类 stripAnsi 不认的）照旧删。
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 
@@ -911,12 +1070,21 @@ export function createCommandRunner(opts = {}) {
       const settle = (rawOutput, exitCode, extra) => {
         if (finished) return;
         cleanup();
-        const stripped = stripAnsi(family === "powershell" ? stripTerminalNoise(rawOutput) : rawOutput);
-        // PowerShell 分支多一步清洗（§6.4）：bash 分支的输出一个字节都不许变。
+        const stripped = stripAnsi(
+          family === "bash"
+            ? rawOutput
+            : family === "cmd"
+              ? stripCmdTerminalNoise(rawOutput)
+              : stripTerminalNoise(rawOutput),
+        );
+        // PowerShell / cmd 分支各多一步清洗（§4.1-PS §4.1-cmd）：bash 分支的输出一个
+        // 字节都不许变，所以只有 bash 走原样。
         const cleaned =
           family === "powershell"
             ? cleanPowerShellOutput(stripped, { echoLines: payload.split("\r") })
-            : stripped;
+            : family === "cmd"
+              ? cleanCmdOutput(stripped, { echoLines: payload.split("\r") })
+              : stripped;
         const { output, truncated } = truncateOutput(cleaned);
         const durationMs = Date.now() - startedAt;
         log({

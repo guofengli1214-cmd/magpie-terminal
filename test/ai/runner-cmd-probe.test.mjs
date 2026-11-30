@@ -134,11 +134,15 @@ test("cmd 探测：远端 shell 名不含 cmd.exe 也能试出来，run 用 cmd 
 
   const runWrite = registry.writes.find(({ data }) => String(data).includes("__MT_S_"));
   assert.ok(runWrite, "必须发过执行串");
-  // cmd 包装串的形态：echo 标记 + 命令 + echo 标记%ERRORLEVEL%，行尾 CR。
+  // cmd 包装串的形态：ver >nul 清零 + echo 标记 + 命令 + echo 标记%ERRORLEVEL%，行尾 CR。
+  // （0.5.0-R3：载荷首行改成 `ver >nul`，退出码清零，见 PROTOCOL §4.1-cmd）
   assert.ok(runWrite.data.includes("%ERRORLEVEL%"), `必须是 cmd 包装串：${JSON.stringify(runWrite.data)}`);
   assert.equal(runWrite.data.includes("printf"), false, "cmd 分支不得出现 printf");
   assert.equal(runWrite.data.includes("\n"), false, "cmd 分支不得含裸 \\n");
-  assert.ok(runWrite.data.startsWith("echo __MT_S_"), runWrite.data.slice(0, 30));
+  assert.ok(
+    runWrite.data.startsWith("ver >nul\recho __MT_S_"),
+    runWrite.data.slice(0, 40),
+  );
 
   // 探测顺序：猜的 bash 先试一次，失败后再试 powershell，最后 cmd 成功。
   const probes = probeWrites(registry).map(({ data }) => String(data));

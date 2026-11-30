@@ -81,12 +81,36 @@ test("8. buildCmdPayload：末行是 call echo <endMark>[%ERRORLEVEL%]（call �
 
 test("9. buildCmdPayload：多行命令用 \\r 连接、末尾补一个 \\r", () => {
   const payload = buildCmdPayload("echo a\necho b", "S", "E");
-  assert.equal(payload, "echo S\recho a\recho b\rcall echo E[%ERRORLEVEL%]\r");
+  assert.equal(payload, "ver >nul\recho S\recho a\recho b\rcall echo E[%ERRORLEVEL%]\r");
   assert.equal(payload.includes("\n"), false, "不得含裸 \\n（cmd 按 CR 提交一行）");
   assert.equal(payload.endsWith("\r"), true, "末尾必须补 CR");
   // 逐行预处理：每一行都要过 fixCmdLine（多行里读 stdin 的那一行同样要改写）。
   const multi = buildCmdPayload("pause\necho done", "S", "E");
   assert.ok(multi.includes("pause <nul"), multi);
+});
+
+test("9b. buildCmdPayload：首行是 ver >nul（退出码清零，N1/N2）", () => {
+  for (const command of ["echo WARM", "dir", "a\nb", ""]) {
+    const payload = buildCmdPayload(command, "S", "E");
+    assert.equal(payload.split("\r")[0], "ver >nul", `首行必须是 ver >nul：${JSON.stringify(payload)}`);
+  }
+  // ver 是 cmd 内建命令且会写 ERRORLEVEL=0（探测残留 9009 / 用户手打错的 9009 都被清掉）。
+  assert.ok(buildCmdPayload("echo x", "S", "E").startsWith("ver >nul\r"));
+});
+
+test("9c. fixCmdLine：more 也在读 stdin 名单里（N3）", () => {
+  // 裸 more 读 stdin，会吃掉结束标记行 → 整条会话卡死（probe-more-wedge.json）。
+  assert.equal(fixCmdLine("more"), "more <nul");
+  assert.equal(fixCmdLine("more file.txt"), "more file.txt <nul");
+  // 已有用户自己的 < 重定向时不动（CMD_HAS_STDIN_REDIR）。
+  const withRedir = "more < x.txt";
+  assert.equal(fixCmdLine(withRedir), withRedir, "已有 < 重定向时不许再加 <nul");
+  // 多段里的 more 只改那一段（段间原有空白会被保留，这里比归一化后的结果）。
+  assert.equal(
+    fixCmdLine("more & echo AFTER").replace(/\s+/g, " "),
+    "more <nul & echo AFTER",
+    fixCmdLine("more & echo AFTER"),
+  );
 });
 
 // ------------------------------------------------ timeoutTextFor：动态文案
