@@ -68,6 +68,17 @@ export const DEFAULT_QUIET_MAX_FACTOR = 16;
  */
 export const DEFAULT_TAIL_GRACE_MS = 120;
 
+/**
+ * 能力探测的每支家族超时上限（0.5.0）。
+ *
+ * 远端 shell 家族改成「运行期逐支试」后，一个会话可能要试三支，所以每支都不能等太久。
+ * 总预算见 DEFAULT_PROBE_BUDGET_MS。
+ */
+export const DEFAULT_PROBE_TIMEOUT_MS = 5000;
+
+/** 能力探测一轮（所有候选家族加起来）的总预算上限（0.5.0）。 */
+export const DEFAULT_PROBE_BUDGET_MS = 12000;
+
 /** 静默超时 / 总超时的中文说明（逐字来自 PROTOCOL §4.3）。 */
 export const USER_TEXT_QUIET =
   "命令没有按预期结束，可能进入了交互模式（比如等待输入）。";
@@ -133,21 +144,27 @@ export function buildPayload(command, startMark, endMark) {
 }
 
 /**
- * 这个会话该用哪种包装串（TASK-FIX-PS-SHELL §6.1）。
+ * 这个会话该用哪种包装串（TASK-FIX-PS-SHELL §6.1，0.5.0 加 cmd 家族）。
  *
- * 只认两个家族：
+ * 认三个家族：
  *   - `PowerShell 7` / `PowerShell 5` / `pwsh` 这类展示名 → `"powershell"`
+ *   - `cmd` / `C:\Windows\system32\cmd.exe` 这类名字 → `"cmd"`
  *   - 其它一切（`bash`、`ssh user@host`、`null`、`undefined`）→ `"bash"`
  *
- * 为什么 SSH 远端必须落回 bash：远程会话的 `session.shell.name` 是
- * `ssh <user>@<host>`（src/ssh/registry.mjs），远端跑的是 Linux bash，
- * 绝不是 PowerShell。别往这里加第三个分支。
+ * 名字只是**猜测**：远程会话的 `session.shell.name` 是 `ssh <user>@<host>`
+ * （src/ssh/registry.mjs），永远不含 `cmd.exe`，所以远端到底跑的是哪种 shell
+ * 只能在运行期用探测串试出来（`probe()` + `families` 缓存）。这里给出的
+ * 只是「先试哪一支」的顺序。
+ *
+ * cmd 的判据只认路径末尾（`^` 或 `/`\ 分隔）的 `cmd` / `cmd.exe`：
+ * 放在 powershell 判断之后，且不匹配 `cmdlet` 之类含 cmd 前缀的名字。
  *
  * @param {string|null|undefined} shellName
- * @returns {"bash"|"powershell"}
+ * @returns {"bash"|"powershell"|"cmd"}
  */
 export function shellFamilyOf(shellName) {
   if (typeof shellName === "string" && /powershell|pwsh/i.test(shellName)) return "powershell";
+  if (typeof shellName === "string" && /(^|[/\\])cmd(\.exe)?$/i.test(shellName.trim())) return "cmd";
   return "bash";
 }
 
@@ -179,6 +196,28 @@ export function buildPowerShellPayload(command, startMark, endMark) {
     `$__mtBad = (-not $?) -or ($Error.Count -gt $__mtErr0) -or ($LASTEXITCODE -ne $__mtLx0 -and $LASTEXITCODE -ne 0)`,
     `Write-Output ('${endMark}' + $(if ($__mtBad) { 1 } else { 0 }))`,
   ].join("\r") + "\r";
+}
+
+/**
+ * cmd.exe 分支的包装串（0.5.0，SSH 到 Windows 的 `cmd.exe`）。
+ *
+ * 交互式 cmd 是**逐行读、逐行执行**（没有 `( … )` 子 shell 分组，也没有 `printf` /
+ * `$?`），所以三行原样按行发，和用户手打完全一样：
+ *   1. `echo <startMark>` 打起点标记；
+ *   2. 命令本体（多行命令按行提交，块语句靠 cmd 自己的续行闭合）；
+ *   3. `echo <endMark>%ERRORLEVEL%` —— `%ERRORLEVEL%` 在**这一行被解析时**才展开，
+ *      那时上一条命令已经跑完，拿到的是真实退出码。
+ *
+ * 行尾一律用 **CR**（与 PowerShell 分支同理：cmd 控制台按 CR 提交一行）。
+ *
+ * @param {string} command
+ * @param {string} startMark
+ * @param {string} endMark
+ * @returns {string}
+ */
+export function buildCmdPayload(command, startMark, endMark) {
+  const body = String(command).replace(/\r\n/g, "\n").replace(/\n/g, "\r");
+  return [`echo ${startMark}`, body, `echo ${endMark}%ERRORLEVEL%`].join("\r") + "\r";
 }
 
 /** 退出码判定行的特征（`-not $?` 只在 `$__mtBad = …` 那一行出现）。 */
@@ -309,6 +348,21 @@ export function buildPowerShellProbePayload(nonce) {
 }
 
 /**
+ * cmd.exe 分支的探测串（0.5.0）。
+ *
+ * cmd 只有内建 `echo`（没有 `printf`，也没有 `Write-Output`），行尾必须 CR。
+ * 回显与真输出同形（都含完整标记）——`probeMarkerSeen()` 的 cmd 分支与 bash 同语义
+ * （`includes`）：cmd 若真能执行，标记一定出现；回显先到只说明终端活着，
+ * 随后执行输出的那一行会再补一次。
+ *
+ * @param {string} nonce
+ * @returns {string}
+ */
+export function buildCmdProbePayload(nonce) {
+  return `echo __MT_PROBE_${nonce}__ok\r`;
+}
+
+/**
  * 探测标记是否真的被「执行」过（PROTOCOL §4.4）。
  *
  * bash 分支的探测串是 `printf '__MT_PROBE_<nonce>__%s\n' "ok"`，回显里只出现
@@ -320,7 +374,7 @@ export function buildPowerShellProbePayload(nonce) {
  *
  * @param {string} text 已 stripAnsi 的累积输出
  * @param {string} marker `__MT_PROBE_<nonce>__ok`
- * @param {"bash"|"powershell"} family
+ * @param {"bash"|"powershell"|"cmd"} family
  * @returns {boolean}
  */
 export function probeMarkerSeen(text, marker, family) {
@@ -388,6 +442,8 @@ function escapeRegExp(value) {
  *        `run()` 显式传 timeoutMs 时改用 min(timeoutMs / 4, 120000)（TASK-0.4.0-F1）
  * @param {number} [opts.tailGraceMs] 看到结束标记后再等多久才 resolve（默认 120ms），
  *        用于「输出里的伪造 endMark 先到、真实结束标记后到」的情形
+ * @param {number} [opts.probeTimeoutMs] 探测**每一支候选家族**的超时上限（默认 5000ms，
+ *        且不超过 timeoutMs）；仅供单测/排障降低等待，生产用默认值
  */
 export function createCommandRunner(opts = {}) {
   const remote = opts.remote;
@@ -400,6 +456,7 @@ export function createCommandRunner(opts = {}) {
   const defaultMinWaitMs = Number.isFinite(opts.minWaitMs) ? opts.minWaitMs : DEFAULT_MIN_WAIT_MS;
   const defaultMaxQuietMs = Number.isFinite(opts.maxQuietMs) ? opts.maxQuietMs : null;
   const defaultTailGraceMs = Number.isFinite(opts.tailGraceMs) ? opts.tailGraceMs : DEFAULT_TAIL_GRACE_MS;
+  const defaultProbeTimeoutMs = Number.isFinite(opts.probeTimeoutMs) ? opts.probeTimeoutMs : DEFAULT_PROBE_TIMEOUT_MS;
 
   /** sessionId -> "local" | "remote" | null（由 ws.mjs 注入） */
   let sessionResolver = () => null;
@@ -413,6 +470,15 @@ export function createCommandRunner(opts = {}) {
   /** sessionId -> "ok" | "unsupported"（能力探测缓存，PROTOCOL §4.4） */
   const capabilities = new Map();
 
+  /**
+   * sessionId -> "bash" | "powershell" | "cmd"（0.5.0：运行期试出来的 shell 家族）。
+   *
+   * 为什么不能只靠 `shellNameResolver`：远程会话的 `shell.name` 是 `ssh u@h`
+   * （src/ssh/registry.mjs），永远不含 `cmd.exe` —— 远端到底跑的是哪种 shell
+   * 只能靠探测串试出来，试出来就缓存在这里，`run()` 直接复用。
+   */
+  const families = new Map();
+
   /** sessionId -> 正在执行的那条命令的上下文（同一会话不并发跑两条） */
   const active = new Map();
 
@@ -425,16 +491,37 @@ export function createCommandRunner(opts = {}) {
     shellNameResolver = typeof fn === "function" ? fn : () => null;
   }
 
-  /** 这个会话该走哪个 payload 分支（`"bash" | "powershell"`）。 */
-  function familyOf(sessionId) {
-    let name = null;
+  /** 这个会话的 shell 展示名（解析器抛错时返回 null，不让执行带崩）。 */
+  function shellNameOf(sessionId) {
     try {
-      name = shellNameResolver(sessionId);
+      return shellNameResolver(sessionId);
     } catch {
       // 解析器自己抛错也不能把命令执行带崩：退化为 bash 分支。
-      name = null;
+      return null;
     }
-    return shellFamilyOf(name);
+  }
+
+  /** 这个会话该走哪个 payload 分支（`"bash" | "powershell" | "cmd"`）。 */
+  function familyOf(sessionId) {
+    return shellFamilyOf(shellNameOf(sessionId));
+  }
+
+  /**
+   * 探测时依次试的候选家族（0.5.0）：猜的那支优先，其余按固定顺序补齐。
+   *
+   * 比如 `ssh u@h` 猜的是 bash → `["bash", "powershell", "cmd"]`；
+   * 一个叫 `cmd.exe` 的会话 → `["cmd", "bash", "powershell"]`。
+   *
+   * @param {string|null|undefined} shellName
+   * @returns {("bash"|"powershell"|"cmd")[]}
+   */
+  function familyCandidates(shellName) {
+    const guess = shellFamilyOf(shellName);
+    const list = [guess];
+    for (const family of ["bash", "powershell", "cmd"]) {
+      if (family !== guess) list.push(family);
+    }
+    return list;
   }
 
   function registryFor(sessionId) {
@@ -463,21 +550,23 @@ export function createCommandRunner(opts = {}) {
   }
 
   /**
-   * 能力探测：每个会话一次，结果按 sessionId 缓存。
+   * 试**一支**家族：发该家族的探测串，看能否读到 `__MT_PROBE_<nonce>__ok`。
    * @param {string} sessionId
+   * @param {"bash"|"powershell"|"cmd"} family
+   * @param {number} timeoutMs 这一支的超时上限
    * @returns {Promise<boolean>}
    */
-  async function probe(sessionId) {
-    const cached = capabilities.get(sessionId);
-    if (cached === "ok") return true;
-    if (cached === "unsupported") return false;
-
+  async function probeFamily(sessionId, family, timeoutMs) {
     const nonce = crypto.randomBytes(6).toString("hex");
     const marker = `__MT_PROBE_${nonce}__ok`;
-    const family = familyOf(sessionId);
-    const payload = family === "powershell" ? buildPowerShellProbePayload(nonce) : buildProbePayload(nonce);
+    const payload =
+      family === "powershell"
+        ? buildPowerShellProbePayload(nonce)
+        : family === "cmd"
+          ? buildCmdProbePayload(nonce)
+          : buildProbePayload(nonce);
 
-    const supported = await new Promise((resolve) => {
+    return await new Promise((resolve) => {
       let buffer = "";
       let done = false;
       const finish = (value) => {
@@ -493,10 +582,48 @@ export function createCommandRunner(opts = {}) {
         if (probeMarkerSeen(stripAnsi(buffer), marker, family)) finish(true);
       };
       const detach = attach(sessionId, onOutput);
-      const timer = setTimeout(() => finish(false), defaultTimeoutMs > 5000 ? 5000 : defaultTimeoutMs);
+      const timer = setTimeout(() => finish(false), timeoutMs);
       if (timer && typeof timer.unref === "function") timer.unref();
       if (!writeTo(sessionId, payload)) finish(false);
     });
+  }
+
+  /**
+   * 能力探测：每个会话一次，结果按 sessionId 缓存。
+   *
+   * 0.5.0：家族不再靠名字猜定，而是**运行期依次试**（sh 猜的那支优先，
+   * 其余按 bash → powershell → cmd 补齐）：远端是 Windows 的 cmd.exe 时
+   * `printf` / `$?` 都不存在，早先只试 bash 一支 → 5 秒拿不到哨兵 →
+   * 整台机器上 AI 一条命令都跑不了。
+   *
+   * 预算：每支不超过 `defaultProbeTimeoutMs`（默认 5000ms，且不超过 timeoutMs），
+   * 整轮不超过 `min(timeoutMs, DEFAULT_PROBE_BUDGET_MS = 12000)`。
+   * 已试出家族的会话只试那一支，不再重试三支。
+   *
+   * @param {string} sessionId
+   * @returns {Promise<boolean>}
+   */
+  async function probe(sessionId) {
+    const cached = capabilities.get(sessionId);
+    if (cached === "ok") return true;
+    if (cached === "unsupported") return false;
+
+    const known = families.get(sessionId);
+    const candidates = known ? [known] : familyCandidates(shellNameOf(sessionId));
+    const perProbeMs = Math.min(defaultProbeTimeoutMs, defaultTimeoutMs);
+    const deadline = Date.now() + Math.min(defaultTimeoutMs, DEFAULT_PROBE_BUDGET_MS);
+
+    let supported = false;
+    for (const family of candidates) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const ok = await probeFamily(sessionId, family, Math.min(perProbeMs, remaining));
+      if (ok) {
+        supported = true;
+        families.set(sessionId, family);
+        break;
+      }
+    }
 
     capabilities.set(sessionId, supported ? "ok" : "unsupported");
     if (!supported) {
@@ -579,12 +706,15 @@ export function createCommandRunner(opts = {}) {
     const limit = Number.isFinite(timeoutMs) ? timeoutMs : defaultTimeoutMs;
     const minWait = Number.isFinite(minWaitMs) ? minWaitMs : defaultMinWaitMs;
 
-    const family = familyOf(sessionId);
+    // 家族优先用探测试出来的（families），没试出来才按名字猜。
+    const family = families.get(sessionId) || familyOf(sessionId);
     const { startMark, endMark } = makeMarks();
     const payload =
       family === "powershell"
         ? buildPowerShellPayload(command, startMark, endMark)
-        : buildPayload(command, startMark, endMark);
+        : family === "cmd"
+          ? buildCmdPayload(command, startMark, endMark)
+          : buildPayload(command, startMark, endMark);
     // 日志里绝不出现完整命令（PROTOCOL §4.5）。
     // TASK-FIX17-E R3：前 40 字符也要过 `redact()`。
     //   为什么：这 40 字符是**用户原话切片**，里面可能带 `-p密码`、`--token=…`
@@ -729,15 +859,17 @@ export function createCommandRunner(opts = {}) {
     });
   }
 
-  /** 会话关闭时清缓存（PROTOCOL §6.7）。 */
+  /** 会话关闭时清缓存（PROTOCOL §6.7）。家族缓存必须一起清（会话结束别留脏缓存）。 */
   function dispose(sessionId) {
     capabilities.delete(sessionId);
+    families.delete(sessionId);
     active.delete(sessionId);
   }
 
   /** 仅供测试：清空全部缓存。 */
   function reset() {
     capabilities.clear();
+    families.clear();
     active.clear();
   }
 

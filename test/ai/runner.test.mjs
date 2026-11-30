@@ -16,6 +16,8 @@ import {
   USER_TEXT_QUIET,
   USER_TEXT_TIMEOUT,
   USER_TEXT_UNSUPPORTED,
+  buildCmdPayload,
+  buildCmdProbePayload,
   buildPayload,
   buildPowerShellPayload,
   buildPowerShellProbePayload,
@@ -947,4 +949,50 @@ test("修复3：命令输出里含本命令 nonce 的 endMark+数字时，仍拿
   assert.equal(result.exitCode, 0, "必须拿真实 exitCode 0，不是伪造的 99");
   assert.ok(result.output.includes("__99"), `echo 出来的伪造标记文本必须保留：${JSON.stringify(result.output)}`);
   assert.ok(result.output.includes("real-output"), `真实输出不能丢：${JSON.stringify(result.output)}`);
+});
+
+// --------------------------------------------- cmd.exe 分支（0.5.0，SSH 到 Windows）
+// 远端 `shell.name` 是 `ssh u@h`，永远不含 cmd.exe，所以家族只能运行期试出来
+// （`families` 缓存）；这里只锁纯函数与名字映射，探测/缓存行为在
+// `test/ai/runner-cmd-probe.test.mjs` 里锁。
+
+test("cmd：shellFamilyOf 认 cmd / cmd.exe，且放在 powershell 判断之后", () => {
+  assert.equal(shellFamilyOf("C:\\Windows\\system32\\cmd.exe"), "cmd");
+  assert.equal(shellFamilyOf("cmd"), "cmd");
+  assert.equal(shellFamilyOf("cmd.exe"), "cmd");
+  assert.equal(shellFamilyOf("/bin/cmd"), "cmd");
+  assert.equal(shellFamilyOf("  cmd.exe  "), "cmd");
+  // 原有六条映射的语义一个字都不许变（powershell 优先）。
+  assert.equal(shellFamilyOf("PowerShell 7"), "powershell");
+  assert.equal(shellFamilyOf("pwsh"), "powershell");
+  assert.equal(shellFamilyOf("bash"), "bash");
+  assert.equal(shellFamilyOf("ssh u@h"), "bash");
+  assert.equal(shellFamilyOf(null), "bash");
+  assert.equal(shellFamilyOf(undefined), "bash");
+  // 含 cmd 前缀但不是 cmd 的名字不能误判。
+  assert.equal(shellFamilyOf("cmdlet"), "bash");
+  assert.equal(shellFamilyOf("cmd.exe.bak"), "bash");
+});
+
+test("cmd：buildCmdPayload 逐字等于 §2.1 的模板", () => {
+  assert.equal(
+    buildCmdPayload("dir", "__S__", "__E__"),
+    "echo __S__\rdir\recho __E__%ERRORLEVEL%\r",
+  );
+  // 行尾一律 CR：用 \n 不会被 cmd 当成提交。
+  assert.ok(buildCmdPayload("dir", "__S__", "__E__").endsWith("\r"), "必须用 CR 结尾");
+});
+
+test("cmd：多行命令按行提交，CRLF 先归一成 CR", () => {
+  const payload = buildCmdPayload("a\r\nb", "__S__", "__E__");
+  assert.equal(payload, "echo __S__\ra\rb\recho __E__%ERRORLEVEL%\r");
+  assert.equal(payload.includes("\n"), false, "不得含裸 \n");
+  assert.equal(payload.includes("\r\r"), false, "不得出现双 CR");
+  const multi = buildCmdPayload("echo 1\n\necho 2", "__S__", "__E__");
+  assert.equal(multi, "echo __S__\recho 1\r\recho 2\recho __E__%ERRORLEVEL%\r");
+});
+
+test("cmd：buildCmdProbePayload 是 cmd 的 echo 探测串（CR 结尾）", () => {
+  assert.equal(buildCmdProbePayload("ab12"), "echo __MT_PROBE_ab12__ok\r");
+  assert.equal(buildCmdProbePayload("ab12").includes("printf"), false, "cmd 没有 printf");
 });
