@@ -290,10 +290,19 @@ export function buildCmdPayload(command, startMark, endMark) {
 满足任一即结束：
 
 - 收到 `endMark<数字>` → 拿 exitCode
-- 静默 ≥ `quietMs`（默认 1000ms）**且** 已过 `minWaitMs`（默认 300ms）→ exitCode 为 `null`，附 `userText: "命令没有按预期结束，可能进入了交互模式（比如等待输入）。"`，同时发 `agent.stop` 语义给模型让它别等了
-- 超过 `timeoutMs`（默认 600000ms）→ 同上，`userText: "命令超过 10 分钟还没结束，已放弃等待。"`
+- 超过 `timeoutMs`（默认 600000ms）→ exitCode 为 `null`，附 `userText: "命令超过 10 分钟还没结束，已放弃等待。"`
 
-模型可通过 `run_command` 的可选参数 `timeoutMs`（上限 1800000）为单条命令申请更长总超时；显式传 `timeoutMs` 时静默上限放宽到 `min(timeoutMs/4, 120000)`（默认仍是 `quietMs × 16 = 16000ms`，不随总超时放宽）。
+**静默不判死（0.5.0 需求 6）**：命令长时间没有新输出**不再**被当成「结束了」。
+没输出只记 `COMMAND_IDLE_LONG` 日志（每 30 秒一条，带 `idleMs` / `durationMs`），
+命令继续等，直到自己打出结束标记或撞上总超时。
+
+为什么改：`ping -n 40`（40 秒零输出）曾被 `min(timeoutMs/4, 120000)` 的静默上限判成
+`EXEC_QUIET`（`exitCode: null`），agent 记成 failed，模型于是换写法重试，用户看到的是
+「任务半路断了」。旧的 `quietMs × 3 → ×2 爬升 → ×16 封顶` 逻辑保留在
+`quietPolicy: "settle"` 的兼容分支里（只有单测与排障显式传它），生产调用点不传 → 默认 `"wait"`。
+
+依赖「命令结束」来收尾的自动化（例如等一条交互命令退出）现在依赖总超时；
+模型可用 `run_command` 的可选参数 `timeoutMs`（上限 1800000 = 30 分钟）为单条命令申请更长的总超时。
 
 ### 4.4 能力探测（每个会话一次，缓存在 Map 里，按 sessionId）
 
