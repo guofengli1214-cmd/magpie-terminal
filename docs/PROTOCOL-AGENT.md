@@ -76,6 +76,18 @@ export const KNOWN_FIELDS = Object.freeze([
 { type: "agent.attach", aiSessionId: string }   // 1–64 字符
 ```
 
+### 3.2.1 流式帧的 `round`（0.5.0）
+
+```ts
+{ type: "agent.text", requestId: string, taskId: string, text: string, round: number }
+{ type: "agent.reasoning", requestId: string, taskId: string, text: string, round: number }
+```
+
+`agent.text` / `agent.reasoning` 是逐字推送的（一个 delta 一帧），以前不带 `round`，
+前端只能按「当前活动轮次」猜；一旦有并发 / 重连 / 回放，回复就会落到错的轮次。
+0.5.0 起这两条与 `agent.done` / `agent.error` 都带 `round`（与 `agent.start` / `agent.step` /
+`agent.state` 同一个值：任务开始时是 1，`resolveSession()` 解析出来后是该会话的下一轮）。
+
 ### 3.2 服务端 → 客户端
 
 ```ts
@@ -128,14 +140,18 @@ export const KNOWN_FIELDS = Object.freeze([
   reviewReason?: string | null, reviewHit?: string | null }
 
 // 任务结束（成功或失败都会发一次，且只发一次）
+// 0.5.0：`agent.done` 带 `round`（这一轮是第几轮）。前端不许自己猜轮次。
 { type: "agent.done", requestId: string, taskId: string,
   text: string,                          // 模型的最终大白话总结
   steps: number,                         // 总步数
   stopped: boolean,                      // 是否被用户停止
-  durationMs: number }
+  durationMs: number,
+  round: number }                        // 0.5.0：本轮轮次（与 agent.start / agent.step 同一个值）
 
+// 0.5.0：`agent.error` 同样带 `round`。
 { type: "agent.error", requestId: string, taskId: string,
-  code: string, userText: string }
+  code: string, userText: string,
+  round: number }
 
 // 0.4.0 需求 7：agent.attach 的回帧（接管成功）/ 找不到在跑任务则回
 // agent.error{requestId:"", taskId:"", code:"TASK_NOT_FOUND"}。
@@ -585,6 +601,43 @@ export function resolveApproval({ approvalId, approved, scope }) {
    请求本来是别的终端的会话、已被改绑到目标终端自己的会话上（同时服务端记一条
    `AGENT_SESSION_REBOUND`）。前端可以据此提示用户「这条会话属于另一个终端，已为你
    切到当前终端的会话」。没改绑时这个字段**不出现**。
+
+---
+
+## 6.6 会话状态收尾与 `roundOffset`（0.5.0）
+
+### 6.6.1 启动时收尾「没人跑」的残留会话
+
+服务端进程被杀 / 重启之后，磁盘上那些 `status:"open"` 的会话已经没有执行者了。
+`reconcileOrphanSessions(store, {log, keep})`（`src/ai/sessions.mjs`）在 `startServer()`
+里 `server.listen` **之前**跑一次，把「`status` 不是 `stopped` + 不在 `keep` 里 +
+`store.isBusy(id)` 不是 `true`」的会话改成 `stopped`，并往 `trimNote` 追加一句
+`进程重启后收尾（原状态 open）`（追加，不覆盖原文），对每条收尾的会话记一条日志
+`{code:"AI_SESSION_RECONCILED", id}`，返回 `{closed, ids}`。
+
+容错：目录不存在、单条会话文件损坏、单条写盘失败都只记日志，不抛——启动流程不会因为
+一条坏会话起不来。`startServer({skipReconcile: true})` 供测试跳过（否则单测会写进用户真实
+的 `~/.config/magpie-terminal/ai-sessions/`）。
+
+### 6.6.2 `roundOffset`：被裁掉的前面几轮
+
+会话文件超过 512 KB / 200 条消息时会从最旧的轮次裁剪。裁掉之后，剩下的消息 `round`
+从中间某个数开始（例如 `round: 221`），前端按数组下标画轮次就会把第 30 轮显示成第 1 轮。
+
+`trimSession()` 记下被裁掉的消息里**最小的 `round`**，落在会话上：
+
+```js
+roundOffset = Math.max(Number(session.roundOffset) || 0, minDroppedRound - 1)
+```
+
+- 只增不减（同一会话被裁多次取最大偏移）；
+- 没裁掉任何消息时**不动**（旧会话的偏移不会被清零）；
+- `normalizeSession()` 保证这个字段一定存在（`Number` 且 ≥ 0，旧文件 → `0`），所以
+  落盘的单文件多一个数字，不影响 512 KB 上限的语义；
+- `summarize()`（`GET /api/ai/sessions` 的列表项）也带 `roundOffset`，前端不必为了拿到
+  它去拉全文。
+
+前端的显示轮次 = `message.round - session.roundOffset`（后端不做换算，只给出偏移量）。
 
 ---
 

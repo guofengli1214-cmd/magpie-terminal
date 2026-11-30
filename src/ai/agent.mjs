@@ -1257,6 +1257,8 @@ export function createAgentRunner(opts = {}) {
           steps: stepCount,
           stopped: wasStopped === true,
           durationMs: Date.now() - startedAt,
+          // 0.5.0 需求 2.3：这一轮是第几轮 —— 前端不要自己猜（猜错就是“回复落到错的轮次”）。
+          round,
         });
         log({
           level: "info",
@@ -1283,7 +1285,7 @@ export function createAgentRunner(opts = {}) {
       if (socket && bySocket.get(socket) === task) bySocket.delete(socket);
       if (aiSession && byAiSession.get(aiSession) === task) byAiSession.delete(aiSession);
       releaseBusy();
-      emit({ type: "agent.error", requestId, taskId, code, userText });
+      emit({ type: "agent.error", requestId, taskId, code, userText, round });
       // 任务结束必须发且只发一次 done 或 error（PROTOCOL 6.8 第 6 点）。
       log({
         level: "warn",
@@ -1430,7 +1432,7 @@ export function createAgentRunner(opts = {}) {
               streamed += delta;
               // 0.4.0 需求 7：尾巴同步累积，重连后 state().streaming 直接回放。
               streamedTail = (streamedTail + delta).slice(-1200);
-              emit({ type: "agent.text", requestId, taskId, text: delta });
+              emit({ type: "agent.text", requestId, taskId, text: delta, round });
             }
           } catch {
             // 流中断时仍有 stream.text 兜底。
@@ -1453,7 +1455,7 @@ export function createAgentRunner(opts = {}) {
         if (settled) return;
         const finalTextRaw = typeof finalText === "string" ? finalText : "";
         if (reasoning) {
-          emit({ type: "agent.reasoning", requestId, taskId, text: reasoning });
+          emit({ type: "agent.reasoning", requestId, taskId, text: reasoning, round });
           if (sessions && aiSession) {
             // 思考过程跟着本轮的用户消息一起落盘（前端切回来还能展开）。
             void safe(

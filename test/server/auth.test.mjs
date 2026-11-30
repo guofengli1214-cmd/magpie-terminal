@@ -94,7 +94,7 @@ let token;
 
 test.before(async () => {
   port = await freePort();
-  handle = await startServer({ port, log: quiet() });
+  handle = await startServer({ port, log: quiet(), skipReconcile: true });
   token = handle.token;
 });
 

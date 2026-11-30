@@ -81,7 +81,9 @@ async function withEnv(url, fn) {
 
 async function withServer(fn) {
   const port = await freePort();
-  const handle = await startServer({ port, log: () => {} });
+  // 本文件大多用例没有隔离配置目录（它们只测 models / config 的读取），
+  // 启动收尾会去写用户真 `~/.config/magpie-terminal/ai-sessions/` —— 跳过。
+  const handle = await startServer({ port, log: () => {}, skipReconcile: true });
   try {
     return await fn({ port, handle });
   } finally {

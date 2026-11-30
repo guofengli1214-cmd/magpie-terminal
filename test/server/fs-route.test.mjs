@@ -126,15 +126,17 @@ test("本地收窄组：/api/fs/* 只剩 reveal，其余一律 404", async (t) =
     });
   });
 
-  await t.test("POST /api/fs/reveal 缺 body → 400 BAD_BODY（reveal 自己还在）", async () => {
+  await t.test("POST /api/fs/reveal 缺 body → 200 打开下载目录本身（0.5.0 需求 2.1）", async () => {
     await withServer(async ({ api }) => {
       const response = await api("/api/fs/reveal", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: "not json",
+        body: "{}",
       });
-      assert.equal(response.status, 400);
-      assert.equal((await response.json()).code, "BAD_BODY");
+      // 0.5.0：合法 JSON 但没有 path 不再是 400 —— 改成打开下载目录本身。
+      // （坏 JSON 仍然是 400 BAD_BODY，那条在 fs-reveal-dir.test.mjs 里锁着。）
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { ok: true, revealed: true });
     });
   });
 

@@ -87,7 +87,9 @@ async function withEnv(url, fn) {
 
 async function withServer(fn) {
   const port = await freePort();
-  const handle = await startServer({ port, log: () => {} });
+  // 配置目录由调用方的 withPath() 决定（有临时文件），但 ai-sessions 目录只看
+  // `stateDir()`；启动收尾会写真实会话目录 —— 单测一律跳过。
+  const handle = await startServer({ port, log: () => {}, skipReconcile: true });
   try {
     return await fn({ port, handle });
   } finally {

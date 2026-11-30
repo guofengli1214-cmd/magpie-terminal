@@ -10,6 +10,7 @@
 // /api/hosts/:id/fs/* 的 JSON body 上限沿用 http.mjs 的 64KB 读法（路径不长，够用）；
 // PUT/上传走原始 body 的流式通道。
 
+import { mkdir } from "node:fs/promises";
 import { guardPath, statPath } from "../../fs/guard.mjs";
 import { saveRemoteFile } from "../../fs/export.mjs";
 import { isPathInside, revealPath } from "../../fs/reveal.mjs";
@@ -61,6 +62,9 @@ export function statusOf(code) {
       return 403;
     case "BUSY":
       return 423;
+    case "DOWNLOAD_DIR_UNAVAILABLE":
+      // 0.5.0：reveal 不带 path 时要打开「下载目录本身」，目录拿不到/建不出来。
+      return 503;
     case "UNKNOWN_HOST_KEY":
     case "SSH_SECRET_MISSING":
       return 400;
@@ -97,14 +101,34 @@ export function sendError(res, cors, err) {
 }
 
 function parseJson(buffer) {
-  if (!buffer || buffer.length === 0) return null;
+  const parsed = parseJsonBody(buffer);
+  return parsed.ok ? parsed.value : null;
+}
+
+/**
+ * 解析 JSON body，**区分「语法坏」与「结构空」**（0.5.0 需求 2.1）。
+ *
+ * `parseJson()` 把两种失败都压成 `null`，调用方无法区分「请求体是一坨坏 JSON」
+ * 与「合法 JSON 但没有 path」——前者要 400 BAD_BODY，后者要打开下载目录本身。
+ *
+ * - 空 body / 合法 JSON 但不是对象（`null` / 数组 / 数字…）→ `{ok:true, value:null}`
+ *   （结构空：调用方按「没给 path」处理）；
+ * - 语法坏（`JSON.parse` 抛出）→ `{ok:false}`（调用方回 400 BAD_BODY）；
+ * - 合法 JSON 对象 → `{ok:true, value:对象}`。
+ *
+ * @param {Buffer|null} buffer
+ * @returns {{ok:true, value:object|null} | {ok:false}}
+ */
+export function parseJsonBody(buffer) {
+  if (!buffer || buffer.length === 0) return { ok: true, value: null };
+  let parsed;
   try {
-    const parsed = JSON.parse(buffer.toString("utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    return parsed;
+    parsed = JSON.parse(buffer.toString("utf8"));
   } catch {
-    return null;
+    return { ok: false };
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: true, value: null };
+  return { ok: true, value: parsed };
 }
 
 /** `Content-Disposition: attachment; filename*=UTF-8''…`（纯 ASCII 名也走同一套）。 */
@@ -161,16 +185,119 @@ function logEvent(ctx, entry) {
   }
 }
 
-/** `POST /api/fs/reveal`：在文件管理器里定位到下载目录里的那个文件（R6）。 */
-async function handleReveal(req, res, cors, readBody, ctx) {
-  const body = parseJson(await readBody(req, res));
-  if (res.writableEnded) return true;
-  if (!body) {
-    writeJson(res, 400, { code: "BAD_BODY", userText: "请求体必须是 JSON 对象（{path}）。" }, cors);
+/**
+ * `POST /api/fs/reveal` 不带 path：在文件管理器里打开**下载目录本身**（0.5.0 需求 2.1）。
+ *
+ * 为什么需要这条：前端「打开所在文件夹」在没有下载过文件时也得能用，而那时
+ * 请求体里根本没有 path。旧行为是 400 BAD_BODY，用户点了没任何反应。
+ * 目录不存在就建出来（recursive），建不出来 / 不是目录 → 503。
+ */
+async function revealDownloadDir(res, cors, ctx) {
+  const dir = await resolveDownloadDir(ctx);
+  if (!dir) {
+    writeJson(
+      res,
+      503,
+      { ok: false, code: "DOWNLOAD_DIR_UNAVAILABLE", userText: "本机还没有可用的下载目录。" },
+      cors,
+    );
+    return true;
+  }
+  let info = null;
+  try {
+    info = await statPath(dir);
+  } catch (err) {
+    // 只有「不存在」才建目录；其它失败（没权限等）原样回去。
+    if (!err || err.code !== "NOT_FOUND") {
+      writeJson(
+        res,
+        503,
+        {
+          ok: false,
+          code: "DOWNLOAD_DIR_UNAVAILABLE",
+          userText: `下载目录建不出来：${err && err.message ? err.message : "未知错误"}`,
+        },
+        cors,
+      );
+      return true;
+    }
+    try {
+      await mkdir(dir, { recursive: true });
+      info = await statPath(dir);
+    } catch (mkdirErr) {
+      writeJson(
+        res,
+        503,
+        {
+          ok: false,
+          code: "DOWNLOAD_DIR_UNAVAILABLE",
+          userText: `下载目录建不出来：${mkdirErr && mkdirErr.message ? mkdirErr.message : "未知错误"}`,
+        },
+        cors,
+      );
+      return true;
+    }
+  }
+  if (!info || info.type !== "dir") {
+    writeJson(
+      res,
+      503,
+      { ok: false, code: "DOWNLOAD_DIR_UNAVAILABLE", userText: "下载目录不是一个文件夹。" },
+      cors,
+    );
     return true;
   }
   try {
-    const target = guardPath(body.path, { label: "路径" });
+    const revealed = await revealPath(info.path, { spawnImpl: ctx.revealSpawn, isDirectory: true });
+    logEvent(ctx, {
+      level: revealed.ok ? "info" : "warn",
+      code: revealed.ok ? "REVEAL_OPENED" : "REVEAL_FAILED",
+      msg: revealed.ok ? "download folder revealed" : "reveal download folder failed",
+      route: "POST /api/fs/reveal",
+      name: baseName(info.path),
+      isDirectory: true,
+      command: revealed.command,
+      exitCode: Number.isFinite(Number(revealed.exitCode)) ? Number(revealed.exitCode) : null,
+      waited: revealed.waited === true,
+      reason: revealed.ok ? undefined : revealed.code,
+    });
+    if (!revealed.ok) {
+      writeJson(
+        res,
+        500,
+        {
+          ok: false,
+          code: revealed.code || "REVEAL_FAILED",
+          userText: revealed.userText || "打开文件夹失败。",
+        },
+        cors,
+      );
+      return true;
+    }
+    writeJson(res, 200, { ok: true, revealed: true }, cors);
+  } catch (err) {
+    sendError(res, cors, err);
+  }
+  return true;
+}
+
+/** `POST /api/fs/reveal`：在文件管理器里定位到下载目录里的那个文件（R6）。 */
+async function handleReveal(req, res, cors, readBody, ctx) {
+  const parsed = parseJsonBody(await readBody(req, res));
+  if (res.writableEnded) return true;
+  // 0.5.0 需求 2.1：合法 JSON 但没有 path（空 body / {} / 数组 / 非对象）→ 打开
+  // **下载目录本身**；只有「不是合法 JSON」才 400 BAD_BODY。
+  if (!parsed.ok) {
+    writeJson(res, 400, { code: "BAD_BODY", userText: "请求体不是合法的 JSON。" }, cors);
+    return true;
+  }
+  const rawTarget =
+    parsed.value && typeof parsed.value.path === "string" && parsed.value.path.length > 0
+      ? parsed.value.path
+      : null;
+  if (!rawTarget) return revealDownloadDir(res, cors, ctx);
+  try {
+    const target = guardPath(rawTarget, { label: "路径" });
     const dir = await resolveDownloadDir(ctx);
     // 未设置下载目录时任何路径都不在范围内：同样回 400，不给「猜路径」的口子。
     if (!dir || !isPathInside(dir, target)) {
