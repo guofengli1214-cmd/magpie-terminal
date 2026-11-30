@@ -5050,10 +5050,38 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
 .agent-bubbles:hover .bubble-body,
 .agent-bubbles:focus-within .bubble-body { display: block; }
 
+/* 0.5.0 D4：键盘路径。
+   收起态里唯一能聚焦的是气泡自己（按钮在 display:none 的 .bubble-actions 里），
+   所以气泡自己的 :focus-within 就是「键盘展开」的开关（列上的 :focus-within 随之成立）。
+   下面两条是「固定展开」（Enter / Space 切 data-pinned）：即使鼠标和焦点都不在，
+   这一条也保持展开 —— 否则键盘用户一 Tab 走开，按钮就跟着消失了。 */
+/* 特异性必须压过上面的「收起态」两条：`.agent-bubbles:not(:hover):not(:focus-within) X`
+   是 4 个 class（0,4,0），所以这里加上 `.agent-bubbles` 前缀凑到 5 个，
+   否则钉住的气泡一失焦，正文和按钮就又缩回去了。 */
+.agent-bubbles .agent-bubble[data-pinned="true"] .bubble-body { display: block; }
+.agent-bubbles .agent-bubble[data-pinned="true"] .bubble-actions { display: flex; }
+
+/* 气泡自己的焦点环（全局 :focus-visible 在 components.css 顶部，这里显式写一条，
+   避免被 .agent-bubble 的圆角/背景盖掉；颜色只用令牌）。 */
+.agent-bubble:focus-visible {
+  outline: 2px solid var(--term-focus);
+  outline-offset: 2px;
+}
+
+/* 触屏（无 hover）：没有「悬停」这回事，默认就展开正文与按钮（不必再先点一下）。
+   气泡里没有单独的「悬停查看」提示元素（上线提示只有一个原生 title 属性，触屏上
+   系统自己会忽略），所以这里只需要把正文打开这一件事。 */
+@media (hover: none) {
+  .bubble-body { display: block; }
+  .bubble-actions { display: flex; }
+}
+
 .bubble-actions {
   display: flex;
   gap: 8px;
   margin-top: 6px;
+  /* 0.5.0 D5：窄窗不把按钮压扁 —— 放不下就换行，不许把每个字挤成一行。 */
+  flex-wrap: wrap;
 }
 .bubble-btn {
   min-height: 32px;
@@ -5065,6 +5093,33 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
   font: inherit;
   font-size: 12px;
   cursor: pointer;
+  /* 0.5.0 D5：不换行、不伸缩 —— 宽度由文字撑，列窄时整行换到下一行而不是压成竖条。 */
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* 0.5.0 D5：380px 视口下确认卡三按钮原来是 42×163（每字一行）且 .bubble-actions
+   横向溢出（scrollWidth 142 > clientWidth 97）。窄窗时改成一列铺满：每个按钮都
+   拿到整行宽度，命中盒不再被压。
+   内边距同步收到 4px：列宽 149px 时气泡内容区只有 97px（实测 .bubble-actions
+   clientWidth=97），而「剩下的都自动执行」八个 12px 汉字在 12.5px 字号下排版宽
+   约 96px —— 6px 内边距仍会溢出 110 > 97（K5 实测），4px 才能塞进 97px。
+   数字与判定线见 .dispatch/0.5.0/r2/REPORT.md。 */
+@media (max-width: 480px) {
+  .bubble-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .bubble-btn {
+    /* 0 内边距：380px 视口下气泡内容区只剩 97px（列 149 − 列 padding 4 − 气泡
+       padding 16 − 滚动条 15 − 边框 2 ≈ 112，悬浮时滚动条常驻再吃掉 15px），
+       而「剩下的都自动执行」横向排版就要 ~96px；任何左右内边距都会溢出
+       （4px → 101 > 97，实测）。高度靠 min-height:32px 撑住命中盒。 */
+    padding: 6px 0;
+    /* 极端窄列（远小于 380px 视口）时也不许撑出气泡：让按钮自己按列宽收敛。 */
+    max-width: 100%;
+    min-width: 0;
+  }
 }
 .bubble-btn:hover { background: var(--term-raise); color: var(--term-fg); }
 [data-role="bubble-approve"] {

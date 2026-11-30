@@ -26,6 +26,7 @@ async function read(rel) {
 }
 
 const DRAWER_JS = await read("app/ui/ai-drawer.js");
+const ZOOM_JS = await read("app/ui/card-zoom.js");
 const COMPONENTS_CSS = await read("app/styles/components.css");
 
 /** 去掉注释行，只在真代码里断言（不匹配说明文字）。 */
@@ -36,6 +37,7 @@ const code = (source) =>
     .join("\n");
 
 const DRAWER_CODE = code(DRAWER_JS);
+const ZOOM_CODE = code(ZOOM_JS);
 const CSS_STRIPPED = COMPONENTS_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
 
 /* ---------------------------------------------------------------- 最简 DOM 桩 */
@@ -112,26 +114,34 @@ function flattenText(node) {
 
 /* ---------------------------------------------------------------- 1. 放大层探针 */
 
-test("需求9：ai-drawer.js 有放大层与正文容器两个 data-role 探针", () => {
+test("需求9：放大层与正文容器两个 data-role 探针（0.5.0 D6：已搬进 ui/card-zoom.js）", () => {
+  // 0.5.0 D6：放大层的 DOM 从 ai-drawer.js 搬到了共享模块 app/ui/card-zoom.js
+  // （气泡列也要用同一条能力）。探针字符串随之搬家 —— 原断言查的是 DRAWER_CODE 里
+  // 有没有这两个 data-role，现在查模块；抽屉这一侧改查「有没有把 host 交给它」。
   assert.ok(
-    DRAWER_CODE.includes('"data-role": "agent-card-zoom"'),
+    ZOOM_CODE.includes('"data-role": "agent-card-zoom"'),
     '缺少 data-role="agent-card-zoom" 的放大层',
   );
   assert.ok(
-    DRAWER_CODE.includes('"data-role": "card-zoom-body"'),
+    ZOOM_CODE.includes('"data-role": "card-zoom-body"'),
     '缺少 data-role="card-zoom-body" 的正文容器（放大后要能读到全文）',
   );
-  // 放大层必须建在 buildShell 里、且挂在抽屉根节点 host 上（挂 document.body 会关不掉）。
+  // 抽屉仍然要建在 buildShell 里、且挂在抽屉根节点 host 上（挂 document.body 会关不掉）。
   const shell = DRAWER_CODE.slice(
     DRAWER_CODE.indexOf("function buildShell()"),
     DRAWER_CODE.indexOf("function terminalMeta()"),
   );
-  assert.ok(shell.includes("host.appendChild(zoomLayer)"), "放大层必须挂在抽屉根节点 host 上");
+  assert.ok(
+    shell.includes("createCardZoom({ mount: host })"),
+    "抽屉必须把根节点 host 交给共享放大层（挂 document.body 会关不掉）",
+  );
   assert.ok(shell.includes("host.textContent = \"\""), "buildShell 开头会清空 host —— 放大层必须建在末尾");
   assert.ok(
-    shell.indexOf("host.appendChild(composerEl)") < shell.indexOf("host.appendChild(zoomLayer)"),
+    shell.indexOf("host.appendChild(composerEl)") < shell.indexOf("createCardZoom({ mount: host })"),
     "放大层必须建在 composerEl 之后（buildShell 的最后）",
   );
+  // 共享模块自己不允许回落到 document.body（同样的理由）。
+  assert.equal(/document\.body/.test(ZOOM_CODE), false, "放大层绝不回落到 document.body");
 });
 
 /* ---------------------------------------------------------------- 2. 两处调用点 */

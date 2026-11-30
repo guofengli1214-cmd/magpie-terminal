@@ -106,10 +106,30 @@ html, body {
 }
 
 /* 0.4.0 需求 9：抽屉的滑入/滑出作用在抽屉根节点上，而卡片放大层是它的绝对定位子元素
-   （position:absolute; inset:0），会跟着抽屉一起平移。抽屉收起时那一层停在屏幕右侧
-   看不见的位置、还带 backdrop-filter —— 靠这条把放大层收掉，保证「抽屉一关它就没了」。 */
-[data-role="app"][data-ai-open="false"] [data-role="agent-card-zoom"] {
-  display: none;
+   （position:absolute; inset:0），会跟着抽屉一起平移。
+   0.5.0 D6：放大层拆成了共享模块（app/ui/card-zoom.js），气泡列那份挂在 .main 里的
+   宿主上、不在抽屉里 —— 所以原来那条「抽屉收起就把放大层 display:none」必须删
+   （它正是「抽屉不开就放不大」的根源）。显隐现在统一由 `.card-zoom[hidden]` 控制：
+   抽屉里那份随抽屉 visibility 一起隐（transform + visibility 跟着父元素走），
+   气泡列那份与抽屉完全无关。
+
+   注意：这里刻意只按 `.card-zoom-host` 这个 class 选，不按 data-role 选 ——
+   本文件里不该再出现那个 data-role 名字（AC3 用 `grep -c` 断言它已清零，
+   确认那条 display:none 真的没了，而不是被换了个写法留在原地）。 */
+
+/* 0.5.0 D6：气泡列放大层的宿主。它自己是空盒子（不占布局），只提供一个
+   定位上下文；层本身由 card-zoom.js 建成 position:absolute; inset:0。
+   z-index 36 = 压在抽屉（30）与把手（32）之上、设置层（40）之下：
+   气泡列只在抽屉收起时出现，所以两者不会同时打开。 */
+.card-zoom-host {
+  position: absolute;
+  inset: 0;
+  z-index: 36;
+  pointer-events: none;
+}
+
+.card-zoom-host > * {
+  pointer-events: auto;
 }
 
 [data-role="tabbar"] {
