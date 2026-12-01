@@ -826,6 +826,23 @@ test("新增1：收起态把正文与按钮藏起来（display:none），并收�
   );
 });
 
+test("新增1b（0.5.0-X3A）：窄窗收起态把放大按钮藏起来（「要你确认改文件」才不折行）", () => {
+  assert.match(
+    SECTION_CODE,
+    /\[data-role="agent-bubbles"\]:not\(:hover\):not\(:focus-within\):not\(\[data-pinned="true"\]\)\s*\.card-zoom-btn\s*\{\s*display:\s*none/,
+    "窄窗收起态必须有「藏放大按钮」这条规则",
+  );
+  // 必须挂在 480px 断点之后（宽窗行为不许变）。
+  const at480 = SECTION_CODE.indexOf("@media (max-width: 480px)");
+  const atRule = SECTION_CODE.indexOf('.card-zoom-btn {\n    display: none', at480);
+  assert.ok(at480 >= 0, "气泡段里必须有 480px 断点");
+
+ assert.ok(atRule > at480, "这条规则必须写在 480px 断点里，不许影响宽窗");
+  // 命中盒尺寸不变（既有断言继续成立，这里只防误删）。
+  assert.match(blockOf(CSS_STRIPPED, ".card-zoom-btn"), /width:\s*24px/);
+  assert.match(blockOf(CSS_STRIPPED, ".card-zoom-btn"), /height:\s*24px/);
+});
+
 test("新增2：容器 pointer-events:auto，段内没有 pointer-events:none", () => {
   const rootBlock = blockOf(CSS_STRIPPED, ".agent-bubbles");
   assert.match(rootBlock, /pointer-events:\s*auto/);
