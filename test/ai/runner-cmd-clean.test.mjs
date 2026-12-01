@@ -262,3 +262,128 @@ test("14. R3B 端到端形态：cleanCommand 结果不含 conhost / ESC，且真
   assert.equal(out.includes("\u001b"), false, `ESC 残留：${JSON.stringify(out)}`);
 });
 
+// ---------------------------------------------------------------------------
+// 0.5.0-X2：长命令的回显被终端折成多行 → 整段漏进 output。
+//
+// 真 PTY 实测（verify4/artifacts/x7-echo-leak.json，cols=120）：命令长 40/90 干净，
+// 130/200/400 全漏（echoLeak.from = 130）。折行形态逐字复算的结论：把折行链每一段
+// **去空白**后顺序拼接，比命令去空白**多 1~3 个字符**；在**每个折行边界各去掉一个
+// 与上一段末字符相同的字符**后，拼接结果与 echoLine 去空白**完全相等** —— PTY 折行
+// 时把断点处那个字符重复吐了一次。cleanCmdOutput 因此改成「拼回整行再全等比较」。
+//
+// 下面的 foldEchoLines 就是这条实测形态的生成器：首段 94 字（提示符占位后的列宽），
+// 之后每段 120 字，且段首重复上一段的末字符 —— 用它对 x7 的 130/200/400 三个样本能
+// **逐字复现** artifacts 里测到的行（94|28、94|98、94|121|121|58）。
+// ---------------------------------------------------------------------------
+
+function foldEchoLines(command) {
+  const lines = [command.slice(0, 94)];
+  let pos = 94;
+  while (pos < command.length) {
+    const prev = lines[lines.length - 1];
+    lines.push(prev[prev.length - 1] + command.slice(pos, pos + 120));
+    pos += 120;
+  }
+  return lines;
+}
+
+/** 折行链 + 段间纯空行（实测形态）。 */
+function withBlankBetween(folded) {
+  const out = [];
+  folded.forEach((line, i) => {
+    if (i > 0) out.push("");
+    out.push(line);
+  });
+  return out;
+}
+
+test("19. X2：130 的命令回显被折成 2 行 → 整链删掉，output 只剩真输出", () => {
+  // 与 artifacts/x7-echo-leak.json 的 130 案例同一条命令（去空白 117 字）。
+  const echoLine = `echo LEN130_OK & rem ${"x".repeat(100)}`;
+  const folded = foldEchoLines(echoLine);
+  assert.equal(folded.length, 2, `夹具必须是折 2 行：${JSON.stringify(folded.map((l) => l.length))}`);
+  assert.equal(folded[0].length, 94, "首段必须是 94 字（实测）");
+  assert.equal(folded[1].length, 28, "第二段必须是 28 字（实测）");
+  // 前提：折行后的每一行都**不等于** echoLine —— 否则这条测不到折行链。
+  for (const line of folded) assert.notEqual(line.replace(/\s+/g, ""), echoLine.replace(/\s+/g, ""));
+
+  const raw = [...withBlankBetween(folded), "LEN130_OK"].join("\r\n");
+  const out = cleanCmdOutput(raw, {
+    echoLines: ["ver >nul", echoLine, "call echo __MT_E_x__[0]"],
+  });
+  assert.equal(out, "LEN130_OK", `折行回显必须整链删干净：${JSON.stringify(out)}`);
+});
+
+test("20. X2：400 的命令回显被折成 4 行（边界各重复 1 字）→ 只剩真输出那一行", () => {
+  // 与 artifacts/x7-echo-leak.json 的 400 案例同一条命令（去空白 387 字）。
+  const echoLine = `echo LEN400_OK & rem ${"x".repeat(370)}`;
+  const folded = foldEchoLines(echoLine);
+  assert.deepEqual(
+    folded.map((line) => line.length),
+    [94, 121, 121, 58],
+    `夹具必须逐字复现实测折行：${JSON.stringify(folded.map((line) => line.length))}`,
+  );
+  // 每个边界都重复了上一段的末字符（这就是「多 1~3 个字符」的来源）。
+  for (let i = 1; i < folded.length; i += 1) {
+    assert.equal(folded[i][0], folded[i - 1][folded[i - 1].length - 1], `第 ${i} 个折行边界没有重复字符`);
+  }
+  const raw = [...withBlankBetween(folded), "LEN400_OK"].join("\r\n");
+  const out = cleanCmdOutput(raw, {
+    echoLines: ["ver >nul", echoLine, "call echo __MT_E_x__[0]"],
+  });
+  assert.equal(out, "LEN400_OK", `4 段折行回显必须整链删干净：${JSON.stringify(out)}`);
+});
+
+test("21. X2 负例：多行真输出（dir 风）不含回显 → 逐字不变", () => {
+  // 与测试 4 同一份真输出，但这次**只**给真输出 + 折行链不该吃掉它。
+  const real = [
+    " 驱动器 C 中的卷没有标签。",
+    " 卷的序列号是 ABCD-1234",
+    "",
+    " C:\\Users\\u 的目录",
+    "2026/12/01  10:00    <DIR>          .",
+    "2026/12/01  10:00               123 file.txt",
+    "               2 个文件            123 字节",
+  ];
+  const echoLine = `echo LEN130_OK & rem ${"x".repeat(100)}`;
+  const raw = [...withBlankBetween(foldEchoLines(echoLine)), ...real].join("\r\n");
+  const out = cleanCmdOutput(raw, {
+    echoLines: ["ver >nul", echoLine, "call echo __MT_E_x__[0]"],
+  });
+  assert.equal(out, real.join("\n"), `真输出必须逐字不变：${JSON.stringify(out)}`);
+});
+
+test("22. X2 负例：2 行拼起来是 echoLine 的真前缀（少 1 字）→ 两行都必须保留", () => {
+  // 只差一个字符 → 不是全等，绝不能按「折行链」丢掉（碎片匹配会在这里误杀）。
+  assert.equal(
+    cleanCmdOutput("echo PREFIX_", { echoLines: ["echo PREFIX_GUARD_ABCD"] }),
+    "echo PREFIX_",
+  );
+  const two = ["echo PREFIX_GUARD_AB", "C"];
+  const out = cleanCmdOutput(two.join("\r\n"), { echoLines: ["echo PREFIX_GUARD_ABCD"] });
+  assert.equal(out, "echo PREFIX_GUARD_AB\nC", `真前缀不许丢：${JSON.stringify(out)}`);
+  // 边界字符恰好相同（去重拼法会吃掉一个字符）时，也只到「前缀」为止 → 仍不许丢。
+  const dup = ["echo PREFFIX_GUARD_AB", "BC"];
+  const outDup = cleanCmdOutput(dup.join("\r\n"), { echoLines: ["echo PREFFIX_GUARD_ABCDEF"] });
+  assert.equal(outDup, "echo PREFFIX_GUARD_AB\nBC", `边界去重也不许误杀：${JSON.stringify(outDup)}`);
+});
+
+test("23. X2：命令带 BEL 且标记行回显被折行 → C0 不进结果，真输出还在", () => {
+  const markEcho = "call echo __MT_E_a1b2c3d4e5f6__[%ERRORLEVEL%] & rem " + "y".repeat(80);
+  const folded = foldEchoLines(markEcho);
+  assert.equal(folded.length, 2, `标记回显夹具必须折 2 行：${JSON.stringify(folded.map((l) => l.length))}`);
+  // 真 PTY 实测：BEL 会落在行首 / 独占一行（0.5.0-R3D）。
+  const raw = [
+    "\u0007" + folded[0],
+    "\u0007",
+    "\u0007" + folded[1],
+    "__MT_E_a1b2c3d4e5f6__[0]",
+    "REAL_MARK_OUT",
+  ].join("\r\n");
+  const out = cleanCmdOutput(raw, {
+    echoLines: ["ver >nul", markEcho, "call echo __MT_E_a1b2c3d4e5f6__[%ERRORLEVEL%]"],
+  });
+  assert.equal(out, "REAL_MARK_OUT", `BEL + 折行标记回显必须清干净：${JSON.stringify(out)}`);
+  assert.equal(out.includes("\u0007"), false, "BEL 残留");
+  assert.equal(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(out), false, "C0 残留");
+});

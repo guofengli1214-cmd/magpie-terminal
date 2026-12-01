@@ -508,6 +508,15 @@ export function cleanPowerShellOutput(text, opts = {}) {
  * @returns {string}
  */
 export function cleanCmdOutput(text, opts = {}) {
+  // 0.5.0-X2（折行回显链）要解决的问题：终端宽度 120 列时，`cmd` 会把超宽的命令回显折成
+  // 多行，每行都不等于任何 echoLine → 整段回显漏进 AI 读到的 output（verify4 实测：
+  // 命令长 40/90 干净，130/200/400 全漏，echoLeak.from = 130）。
+  // 实测结论（对 130/200/400 三个样本逐字复算）：把折行链的每一段**去掉全部空白**后顺序拼接，
+  // 比命令去空白**多 1~3 个字符**；在**每个折行边界各去掉一个与上一段末字符相同的字符**后，
+  // 拼接结果与 echoLine 去空白**完全相等**（130/200/400 全中）—— PTY 折行时把断点处那个
+  // 字符重复吐了一次（`…xxx` | `xxx…`）。修法只能是「把连续若干行拼回一条完整回显，
+  // 再与 echoLine 全等比较」；**不许用前缀/后缀碎片匹配**：`echo PING_DONE` 的回显与真输出
+  // `PING_DONE` 是后缀关系，碎片判据会把真输出误杀（见下面规则 1 的注释与测试 7）。
   if (typeof text !== "string" || text.length === 0) return "";
   const squash = (s) => s.trim().replace(/\s+/g, " ");
   const echoLines = Array.isArray(opts && opts.echoLines)
@@ -554,9 +563,80 @@ export function cleanCmdOutput(text, opts = {}) {
   //    只有「短且不像路径」的残片才允许被整行丢弃。
   const PARTIAL_PROMPT_RE = /^[^\s>:\\]{1,16}>[ \t]*/;
 
+  // 5. 折行回显链（0.5.0-X2）。
+  //    PTY 宽度 120 列时 `cmd` 会把超宽的回显折成多行，每行都不等于任何 echoLine →
+  //    整段回显漏进 output（verify4 实测，cols=120：命令 40/90 干净，130/200/400 全漏）。
+  //
+  //    实测结论（对 130/200/400 三个样本逐字复算）：把折行链的每一段**去掉全部空白**后
+  //    顺序拼接，比命令去空白**多 1~3 个字符**；在**每个折行边界各去掉一个与上一段末字符
+  //    相同的字符**后，拼接结果与 echoLine 去空白**完全相等**（130/200/400 全中）。
+  //    即 PTY 折行时把断点处那个字符重复吐了一次（`…xxx` | `xxx…`）。
+  //    所以这里必须「把连续若干行拼回一条完整回显，再与 echoLine 全等比较」。
+  //
+  //    **不许改成前缀/后缀碎片匹配**：`echo PING_DONE` 的回显与真输出 `PING_DONE` 是
+  //    后缀关系，碎片判据会把真输出误杀（见本文件规则 1 的注释与测试 7）。前缀判定
+  //    只用于「提前放弃这条链」的剪枝，绝不用于「决定丢行」。
+  const echoFlat = echoLines.map((line) => line.replace(/\s+/g, "")).filter((line) => line.length > 0);
+  // 链长上限：超过就放弃（保守，宁可漏一点回显也不丢真输出）。
+  const WRAP_CHAIN_MAX = 40;
+
+  /**
+   * 从第 `start` 行起尝试把折行回显拼回一条整行。
+   *
+   * 规则：
+   *   - 空行不参与拼接（PTY 折到行尾时会多吐一个换行，实测 130/200/400 的链里都夹着
+   *     纯空行），但要算进 consumed —— 跳行按**物理行数**算；
+   *   - 纯标记行是包装串的终点，遇到就放弃；
+   *   - 每拼一段可用两种拼法：直接拼、或（当段首字符与上一段末字符相同时）去掉一个再拼；
+   *   - 只接受与某条 echoLine 去空白后**完全相等**；≥2 段的重新拼接才生效
+   *     （单行整行回显仍由 `isEchoLine` 处理，行为不变）；
+   *   - 剪枝：拼法必须是某条 echoFlat 的前缀，否则丢掉（只影响性能与链长，不影响判定）。
+   *
+   * @returns {{consumed: number, flat: string}|null} consumed = 要跳过的物理行数
+   */
+  const consumeWrappedEcho = (lines, start) => {
+    if (echoFlat.length === 0) return null;
+    // 链头必须是**非空行**：真输出前面那些真空行（剥 C0 / 删标记留下的）不属于任何回显，
+    // 不能让链从空行起跳把它们一起吃掉。
+    if (lines[start].replace(/\s+/g, "").length === 0) return null;
+    const isFlatPrefix = (s) => echoFlat.some((e) => e.startsWith(s));
+    let accs = [""];
+    let segments = 0;
+    let used = 0;
+    for (let j = start; j < lines.length && used < WRAP_CHAIN_MAX; j += 1) {
+      const line = lines[j];
+      if (isMarkLine(line)) return null;
+      const flat = line.replace(/\s+/g, "");
+      used += 1;
+      if (flat.length === 0) continue; // 折行链里夹的空行：不参与拼接，只计入物理行数
+      segments += 1;
+      const next = [];
+      for (const acc of accs) {
+        next.push(acc + flat);
+        // 折行边界重复字符：上一段末字符 === 本段首字符 → 去掉本段首字符再拼。
+        if (acc.length > 0 && flat[0] === acc[acc.length - 1]) next.push(acc + flat.slice(1));
+      }
+      accs = [...new Set(next)].filter(isFlatPrefix);
+      if (accs.length === 0) return null; // 再拼也不可能等于任何回显 → 这条不是折行链
+      if (segments < 2) continue; // 单行情形交给 isEchoLine
+      const hit = accs.find((acc) => echoFlat.includes(acc));
+      if (hit !== undefined) return { consumed: used, flat: hit };
+    }
+    return null;
+  };
+
+  const lines = dePrompted.split("\n");
   const kept = [];
-  for (const rawLine of dePrompted.split("\n")) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
     if (isMarkLine(rawLine) || isEchoLine(rawLine)) continue;
+    // 先判单行整行回显：一条**完整**的回显行永远不会成为折行链的链头，
+    // 否则它会顺着链把后面的真输出一起吞掉。
+    const wrapped = consumeWrappedEcho(lines, i);
+    if (wrapped) {
+      i += wrapped.consumed - 1;
+      continue;
+    }
     const pp = PARTIAL_PROMPT_RE.exec(rawLine);
     if (pp) {
       const rest = rawLine.slice(pp[0].length);
