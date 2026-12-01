@@ -4996,7 +4996,12 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
   /* 单条太长时自己滚，不把整列顶出可视区。 */
   max-height: 56vh;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  /* 0.5.0-X5：这里绝不能用 contain。气泡内容没溢出时它自己滚不动，contain 又禁止
+     把滚动冒泡给列 —— 鼠标压在正文上打滚轮，整列 1px 都不动（X4V 实测 4×dy120
+     合计 0px；鼠标压列 padding 上则是 480px）。用 auto：气泡自己先滚，滚到头
+     再按浏览器原生滚动链交给列。列的 contain（4960 行）保留，它挡的是列滚到头
+     继续滚 .main。 */
+  overscroll-behavior: auto;
 }
 .agent-bubble[data-kind="human"] {
   background: color-mix(in srgb, var(--term-selection) 72%, transparent);
