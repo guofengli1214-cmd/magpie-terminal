@@ -78,6 +78,57 @@ function bubbleSection() {
 /** 段内去注释的声明（AC3/AC4/AC5 的 grep 都用它，免得把说明文字算进去）。 */
 const SECTION_CODE = bubbleSection().replace(/\/\*[\s\S]*?\*\//g, "");
 
+/**
+ * 从 `from` 开始按大括号配平，返回与之配对的 `}` 下标（找不到就 -1）。
+ *
+ * 0.5.0-X4（N2）：只数真大括号。CSS 段里已经去过注释，所以不会有注释里的括号干扰。
+ */
+function matchingBrace(text, from) {
+  let depth = 0;
+  for (let i = from; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 扫描 `text`，找出所有 `header`（如 `@media (max-width: 480px)`）开头的块。
+ *
+ * @returns {{open: number, close: number}[]} `open` = 该块 `{` 的下标，`close` = 配对的 `}` 下标
+ */
+function mediaBlockRanges(text, header) {
+  const out = [];
+  let at = text.indexOf(header);
+  while (at >= 0) {
+    const open = text.indexOf("{", at + header.length);
+    if (open < 0) break;
+    const close = matchingBrace(text, open);
+    if (close < 0) break;
+    out.push({ open, close });
+    at = text.indexOf(header, close + 1);
+  }
+  return out;
+}
+
+/**
+ * 按正则找到一条规则的选择器头，再配平出它自己的 `{}` 区间。
+ *
+ * @returns {{open: number, close: number}|null} `open` = 规则 `{` 的下标，`close` = 配对的 `}` 下标
+ */
+function ruleBlockRange(text, headerPattern) {
+  const match = headerPattern.exec(text);
+  if (!match) return null;
+  const open = match.index + match[0].length - 1;
+  if (text[open] !== "{") return null;
+  const close = matchingBrace(text, open);
+  return close < 0 ? null : { open, close };
+}
+
 /* ================================================================ DOM 桩 */
 
 /**
@@ -193,8 +244,38 @@ function fakeElement(tag) {
       this._listeners = this._listeners || {};
       (this._listeners[type] = this._listeners[type] || []).push(fn);
     },
-    dispatch(type) {
-      for (const fn of (this._listeners && this._listeners[type]) || []) fn({ target: this });
+    removeEventListener(type, fn) {
+      const list = (this._listeners && this._listeners[type]) || [];
+      const at = list.indexOf(fn);
+      if (at >= 0) list.splice(at, 1);
+    },
+    dispatch(type, event = {}) {
+      // 0.5.0-X4：容额外字段（focusin 要带 target，pointerdown 要带被按下的节点）。
+      const list = (this._listeners && this._listeners[type]) || [];
+      for (const fn of list.slice()) fn({ type, target: this, currentTarget: this, ...event });
+    },
+    /** 自己的祖先链里有没有 `node`（focusin 的「必须在列里」判定要用）。 */
+    contains(node) {
+      let walk = node;
+      while (walk) {
+        if (walk === this) return true;
+        walk = walk.parentNode;
+      }
+      return false;
+    },
+    /** 单类选择器版本的 closest（气泡列只用 `.agent-bubble` 这种）。 */
+    closest(selector) {
+      const cls = String(selector).replace(/^\./, "");
+      let walk = this;
+      while (walk) {
+        if (String(walk.className || "").split(/\s+/).includes(cls)) return walk;
+        walk = walk.parentNode;
+      }
+      return null;
+    },
+    /** 几何：默认全 0（「没有布局」），需要时由测试往 `_rect` 里摆一份。 */
+    getBoundingClientRect() {
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, ...(this._rect || {}) };
     },
     querySelector(selector) {
       return this.querySelectorAll(selector)[0] || null;
@@ -809,6 +890,167 @@ test("R7：气泡半透明（color-mix + transparent），段里没有颜色字�
   assert.match(blockOf(CSS_STRIPPED, '.agent-bubble[data-kind="human"]'), /color-mix\(in srgb,/);
 });
 
+/* ======================================== 0.5.0-X4：指针 / 键盘的焦点区分 */
+
+/**
+ * 给一条气泡摆一份「底伸出列底」的几何（键盘补偿必须把它拉进来）。
+ * 列可视区固定 top=100 / bottom=400（clientHeight 300），目标气泡 top=300 / bottom=700。
+ */
+function layoutTallBubble(root) {
+  root.clientHeight = 300;
+  root.scrollHeight = 1200;
+  root.scrollTop = 0;
+  root._rect = { top: 100, bottom: 400, left: 0, right: 200, width: 200, height: 300 };
+  const bubbles = root.querySelectorAll(".agent-bubble");
+  const tall = bubbles[bubbles.length - 2] || bubbles[bubbles.length - 1];
+  tall._rect = { top: 300, bottom: 700, left: 0, right: 200, width: 200, height: 400 };
+  // 其余气泡都在视口里（不许它们被当成目标）。
+  for (const other of bubbles) {
+    if (other !== tall) other._rect = { top: 120, bottom: 140, left: 0, right: 200, width: 200, height: 20 };
+  }
+  return tall;
+}
+
+/** 键盘补偿的期望值：br.bottom(700) − rr.bottom(400) + 4 = 304。 */
+const TALL_SCROLL_DELTA = 304;
+
+test("新增11（0.5.0-X4）：指针手势中的 focusin 不许改 scrollTop，键盘的照旧把气泡滚进可见区", async () => {
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    const steps = [];
+    for (let i = 0; i < 8; i += 1) {
+      steps.push({ stepId: `st-${i}`, index: i, kind: "command", status: "done", command: `c${i}`, output: "" });
+    }
+    bubble.render(snapshot({ turns: [{ round: 1, question: "点我", summary: "结论", streamText: "", steps }] }));
+    const tall = layoutTallBubble(root);
+    assert.ok(tall, "要有一条可以聚焦的气泡");
+
+    // ① 键盘路径（Tab 进来 / 程序 focus）：必须补偿 —— 这是 onFocusIn 的原意图。
+    root.scrollTop = 0;
+    root.dispatch("focusin", { target: tall });
+    assert.equal(root.scrollTop, TALL_SCROLL_DELTA, "键盘焦点进来时必须把气泡滚进可见区（原意图不许删）");
+
+    // ② 指针路径：pointerdown 之后的 focusin 一次都不许写 scrollTop（否则按钮被搬走）。
+    root.scrollTop = 0;
+    root.dispatch("pointerdown", { target: tall });
+    assert.equal(root.scrollTop, 0, "pointerdown 本身不许改滚动");
+    root.dispatch("focusin", { target: tall });
+    assert.equal(root.scrollTop, 0, "指针手势进行中不许改 scrollTop（真鼠标才点得开按钮）");
+
+    // ③ 手势结束（mouseup 在 focusin 之后）：键盘路径必须恢复（不能把键盘用户一起卡死）。
+    root.dispatch("mouseup", { target: tall });
+    root.scrollTop = 0;
+    root.dispatch("focusin", { target: tall });
+    assert.equal(root.scrollTop, TALL_SCROLL_DELTA, "手势结束后的 focusin 必须恢复补偿");
+
+    // ③b pointercancel / touchcancel（触屏被滚动接管）也必须清。
+    for (const type of ["pointercancel", "touchcancel"]) {
+      root.scrollTop = 0;
+      root.dispatch("pointerdown", { target: tall });
+      root.dispatch(type, { target: tall });
+      root.dispatch("focusin", { target: tall });
+      assert.equal(root.scrollTop, TALL_SCROLL_DELTA, `${type} 之后补偿必须恢复`);
+    }
+
+    // ③c **触屏顺序**：pointerup / touchend 比 focusin 早（真机实测），
+    //     所以这两个事件本身**不许**清掉手势标志 —— 清了就等于没修。
+    root.scrollTop = 0;
+    root.dispatch("pointerdown", { target: tall });
+    root.dispatch("pointerup", { target: tall }); // 触屏：早于 focusin
+    root.dispatch("touchend", { target: tall }); // 触屏：早于 focusin
+    root.dispatch("focusin", { target: tall }); // ← 触屏的 focusin 在这里才来
+    assert.equal(root.scrollTop, 0, "触屏顺序下 focusin 仍属于同一次手势，不许改滚动");
+    root.dispatch("mouseup", { target: tall }); // 合成 mouseup：整轮结束
+    root.scrollTop = 0;
+    root.dispatch("focusin", { target: tall });
+    assert.equal(root.scrollTop, TALL_SCROLL_DELTA, "合成 mouseup 之后必须恢复");
+
+    // ④ 已完整可见的气泡：指针、键盘都不动（既有行为）。
+    root.scrollTop = 0;
+    const small = root.querySelectorAll(".agent-bubble").find((node) => node !== tall);
+    root.dispatch("focusin", { target: small });
+    assert.equal(root.scrollTop, 0, "完整可见的气泡不许被滚动");
+  } finally {
+    fake.restore();
+  }
+});
+
+test("新增12（0.5.0-X4）：手势状态不会卡死（按键 / 列外松开 / pointercancel / destroy 都能复位）", async () => {
+  const fake = installFakeDocument();
+  const winListeners = {};
+  const originalWindow = globalThis.window;
+  globalThis.window = {
+    innerHeight: 800,
+    addEventListener(type, fn) {
+      (winListeners[type] = winListeners[type] || []).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners[type] || [];
+      const at = list.indexOf(fn);
+      if (at >= 0) list.splice(at, 1);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of (winListeners[type] || []).slice()) fn({ type, ...event });
+    },
+  };
+  try {
+    const { bubble, root } = await mountBubbles();
+    const steps = [{ stepId: "s0", index: 0, kind: "command", status: "done", command: "c0", output: "" }];
+    bubble.render(snapshot({ turns: [{ round: 1, question: "点我", summary: "结论", streamText: "", steps }] }));
+    const tall = layoutTallBubble(root);
+
+    // 列上的指针监听都在；window 上的逃生门也在（鼠标在列外松开也要能清）。
+    for (const type of ["pointerdown", "mouseup", "pointercancel", "touchcancel"]) {
+      assert.ok(((root._listeners && root._listeners[type]) || []).length >= 1, `root 必须监听 ${type}`);
+    }
+    for (const type of ["mouseup", "pointercancel", "touchcancel"]) {
+      assert.ok((winListeners[type] || []).length >= 1, `window 必须监听 ${type}`);
+    }
+    // 反向：pointerup / touchend **不许**作为清除点（触屏上它们早于 focusin）。
+    for (const type of ["pointerup", "touchend"]) {
+      assert.equal(((root._listeners && root._listeners[type]) || []).length, 0, `root 不许在 ${type} 上清手势（触屏时序）`);
+      assert.equal((winListeners[type] || []).length, 0, `window 不许在 ${type} 上清手势（触屏时序）`);
+    }
+
+    // ① 指针按住 → 不动；键盘一按就复位（鼠标在窗口外松开时收不到 pointerup）。
+    root.scrollTop = 0;
+    root.dispatch("pointerdown", { target: tall });
+    root.dispatch("focusin", { target: tall });
+    assert.equal(root.scrollTop, 0, "按钮按住时不许改滚动");
+    globalThis.window.dispatch("keydown", { key: "Tab", code: "Tab" });
+    root.dispatch("focusin", { target: tall });
+    assert.equal(root.scrollTop, TALL_SCROLL_DELTA, "只要键盘在动，补偿就必须恢复（不许卡死）");
+
+    // ② 列外松开：window 上的 mouseup 也要能清（焦点元素在列里、鼠标在列外抬起）。
+    root.scrollTop = 0;
+    root.dispatch("pointerdown", { target: tall });
+    globalThis.window.dispatch("mouseup", { target: null });
+    root.dispatch("focusin", { target: tall });
+    assert.equal(root.scrollTop, TALL_SCROLL_DELTA, "列外松开后补偿必须恢复");
+
+    // ③ pointercancel（触屏被滚动接管）同样能清。
+    root.scrollTop = 0;
+    root.dispatch("pointerdown", { target: tall });
+    root.dispatch("pointercancel", { target: tall });
+    root.dispatch("focusin", { target: tall });
+    assert.equal(root.scrollTop, TALL_SCROLL_DELTA, "pointercancel 后补偿必须恢复");
+
+    // ④ destroy 把新加的 root 监听与 window 监听全部摘干净（与 add 成对）。
+    bubble.destroy();
+    for (const type of ["pointerdown", "mouseup", "pointercancel", "touchcancel"]) {
+      assert.equal(((root._listeners && root._listeners[type]) || []).length, 0, `destroy 必须摘掉 root 的 ${type}`);
+    }
+    for (const type of ["mouseup", "pointercancel", "touchcancel", "keydown", "resize"]) {
+      assert.equal((winListeners[type] || []).length, 0, `destroy 必须摘掉 window 的 ${type}`);
+    }
+  } finally {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+    fake.restore();
+  }
+});
+
 /* ================================================= 0.5.0 新增：收起 / 展开 */
 
 test("新增1：收起态把正文与按钮藏起来（display:none），并收紧气泡内边距", () => {
@@ -832,12 +1074,25 @@ test("新增1b（0.5.0-X3A）：窄窗收起态把放大按钮藏起来（「要
     /\[data-role="agent-bubbles"\]:not\(:hover\):not\(:focus-within\):not\(\[data-pinned="true"\]\)\s*\.card-zoom-btn\s*\{\s*display:\s*none/,
     "窄窗收起态必须有「藏放大按钮」这条规则",
   );
-  // 必须挂在 480px 断点之后（宽窗行为不许变）。
-  const at480 = SECTION_CODE.indexOf("@media (max-width: 480px)");
-  const atRule = SECTION_CODE.indexOf('.card-zoom-btn {\n    display: none', at480);
-  assert.ok(at480 >= 0, "气泡段里必须有 480px 断点");
-
- assert.ok(atRule > at480, "这条规则必须写在 480px 断点里，不许影响宽窗");
+  // 必须**落在某个** 480px 媒体块的 `{}` 里面（宽窗行为不许变）。
+  //
+  // 0.5.0-X4（N2）：原来的写法是两次 indexOf 比大小，挡不住「把规则挪到最后一个
+  // 480 块的 `}` 之后」—— 那仍然 atRule > at480。现在按大括号配平算出每个
+  // `@media (max-width: 480px)` 块的 (open, close) 区间，再看目标规则块自身
+  // 的 (ruleOpen, ruleClose) 是否被某个区间包住。
+  const mediaBlocks = mediaBlockRanges(SECTION_CODE, "@media (max-width: 480px)");
+  assert.ok(mediaBlocks.length >= 1, "气泡段里必须有 480px 断点");
+  const rule = ruleBlockRange(
+    SECTION_CODE,
+    /\[data-role="agent-bubbles"\]:not\(:hover\):not\(:focus-within\):not\(\[data-pinned="true"\]\)\s*\.card-zoom-btn\s*\{/,
+  );
+  assert.ok(rule, "必须能解析出「藏放大按钮」这条规则块的 {} 区间");
+  const inside = mediaBlocks.some((m) => rule.open > m.open && rule.close < m.close);
+  assert.ok(
+    inside,
+    `这条规则必须写在 480px 断点里，不许影响宽窗（rule ${rule.open}..${rule.close}；` +
+      `media 块 ${mediaBlocks.map((m) => `${m.open}..${m.close}`).join(", ")}）`,
+  );
   // 命中盒尺寸不变（既有断言继续成立，这里只防误删）。
   assert.match(blockOf(CSS_STRIPPED, ".card-zoom-btn"), /width:\s*24px/);
   assert.match(blockOf(CSS_STRIPPED, ".card-zoom-btn"), /height:\s*24px/);
