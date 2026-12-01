@@ -4946,7 +4946,8 @@ html[data-files-open="true"] .command-orb {
 .agent-bubbles {
   position: absolute;
   right: 16px;
-  bottom: calc(16px + 38px + 10px);
+  /* 0.5.0-X1：toast 弹出时整列上移让位；--toast-stack-h 由 app/ui/toast.js 实测写入（默认 0px）。 */
+  bottom: calc(16px + 38px + 10px + var(--toast-stack-h, 0px));
   z-index: 29;
   box-sizing: border-box;
   display: flex;
@@ -4954,7 +4955,7 @@ html[data-files-open="true"] .command-orb {
   align-items: flex-end;
   gap: 4px;
   width: 25%;
-  max-height: calc(100% - 110px);
+  max-height: calc(100% - 110px - var(--toast-stack-h, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 2px;
@@ -4964,14 +4965,14 @@ html[data-files-open="true"] .command-orb {
 .agent-bubbles:hover,
 .agent-bubbles:focus-within {
   width: 45%;
-  max-height: calc(100% - 110px);
+  max-height: calc(100% - 110px - var(--toast-stack-h, 0px));
 }
 /* 0.5.0 N4：钉住（Enter / Space）的气泡要一直看着，列宽也得跟着展开 ——
    否则焦点一移开就缩回 25%，三个按钮被压成一行一个字（真浏览器实测 31×33）。 */
 .agent-bubbles[data-pinned="true"] {
   width: 45%;
 }
-html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 224px) + 16px + 38px + 10px); }
+html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 224px) + 16px + 38px + 10px + var(--toast-stack-h, 0px)); }
 [data-role="app"][data-ai-open="true"] .agent-bubbles,
 [data-role="main"]:has(> .terminal-empty:not([hidden])) .agent-bubbles,
 .agent-bubbles[data-visible="false"] { display: none; }
@@ -5237,4 +5238,20 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
   padding-left: 8px;
   border-left: 2px solid color-mix(in srgb, var(--term-line-3) 70%, transparent);
   color: var(--term-muted);
+}
+
+/* ===== 0.5.0-X3：≤480px 视口收起态列宽 40% =====
+ * 25% 在 380px 视口只剩 83px，类型标签与按钮全部折行；40% 起，hover/固定态 60%。
+ * 选择器用 [data-role="agent-bubbles"]（根节点属性，见 app/ui/agent-bubbles.js:245），
+ * 避免在媒体查询里再写一个 .agent-bubbles 字面量块。 */
+@media (max-width: 480px) {
+  [data-role="agent-bubbles"] {
+    width: 40%;
+  }
+
+  [data-role="agent-bubbles"]:hover,
+  [data-role="agent-bubbles"]:focus-within,
+  [data-role="agent-bubbles"][data-pinned="true"] {
+    width: 60%;
+  }
 }
