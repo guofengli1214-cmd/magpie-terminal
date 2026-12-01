@@ -749,7 +749,8 @@ test("R7：气泡列段头逐字存在，且选择器都归本段（不再要求
       /^\[data-role="main"\]/.test(selector) ||
       /^\[data-role="bubble-approve"\]/.test(selector) ||
       /^\[data-role="bubble-rest"\]/.test(selector) ||
-      /^\.agent-bubbles:hover/.test(selector);
+      /^\.agent-bubbles:hover/.test(selector) ||
+      /^\[data-role="agent-bubbles"\]/.test(selector);
     assert.ok(ok, `气泡段里出现了不该在这里的选择器：${selector}`);
   }
 });
@@ -764,18 +765,22 @@ test("R7：静止 25%、hover/focus 45%、无 min-width、整列 pointer-events:
   assert.equal(/min-width/.test(rootBlock), false, "不许用 min-width 把气泡列撑超过 25%");
   assert.match(rootBlock, /pointer-events:\s*auto/, "整列必须收鼠标（缝隙里也不能缩回去）");
   assert.match(rootBlock, /gap:\s*4px/);
-  assert.match(rootBlock, /max-height:\s*calc\(100% - 110px\)/);
+  assert.match(rootBlock, /max-height:\s*calc\(100% - 110px - var\(--toast-stack-h, 0px\)\)/);
+  assert.match(rootBlock, /bottom:\s*calc\(16px \+ 38px \+ 10px \+ var\(--toast-stack-h, 0px\)\)/);
 
   const hoverBlock = blockOf(CSS_STRIPPED, ".agent-bubbles:hover,\n.agent-bubbles:focus-within");
   assert.ok(hoverBlock.length > 0, "缺少 hover / focus-within 放大规则");
   assert.match(hoverBlock, /width:\s*45%/);
-  assert.match(hoverBlock, /max-height:\s*calc\(100% - 110px\)/);
+  assert.match(hoverBlock, /max-height:\s*calc\(100% - 110px - var\(--toast-stack-h, 0px\)\)/);
 });
 
 test("R7：文件面板让位 / 抽屉与空态隐藏三条规则都在", () => {
   const filesOpen = blockOf(CSS_STRIPPED, 'html[data-files-open="true"] .agent-bubbles');
   assert.ok(filesOpen.length > 0, "缺少文件面板展开时的让位规则");
-  assert.match(filesOpen, /bottom:\s*calc\(var\(--file-panel-h, 224px\) \+ 16px \+ 38px \+ 10px\)/);
+  assert.match(
+    filesOpen,
+    /bottom:\s*calc\(var\(--file-panel-h, 224px\) \+ 16px \+ 38px \+ 10px \+ var\(--toast-stack-h, 0px\)\)/,
+  );
 
   for (const selector of [
     '[data-role="app"][data-ai-open="true"] .agent-bubbles',
@@ -1243,7 +1248,8 @@ test("R2-D5/D4：气泡段里的选择器仍然只归本段（新加的钉住 / 
       /^\[data-role="main"\]/.test(selector) ||
       /^\[data-role="bubble-approve"\]/.test(selector) ||
       /^\[data-role="bubble-rest"\]/.test(selector) ||
-      /^\.agent-bubbles:hover/.test(selector);
+      /^\.agent-bubbles:hover/.test(selector) ||
+      /^\[data-role="agent-bubbles"\]/.test(selector);
     assert.ok(ok, `气泡段里出现了不该在这里的选择器：${selector}`);
   }
 });

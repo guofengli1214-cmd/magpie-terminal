@@ -31,11 +31,47 @@ export default function createToastStack(elements) {
   let unsubscribe = null;
   let unsubscribeSession = null;
 
+  /* ------------------------- 0.5.0-X1：高度上报 -------------------------
+   * 气泡列是 position:absolute 钉在右下角的，toast 栈（position:fixed，z-index 更高）
+   * 一出来就压在确认卡上，"执行" 按钮点不到（1440×900 重叠 76%，380px 重叠 100%）。
+   * 解决办法：这里把 toast 栈的实测高度写进 :root 的 --toast-stack-h，
+   * 气泡列用 calc() 把自己整体抬上去（见 components.css 的 .agent-bubbles）。
+   * 与 app/ui/file-panel.js 写 --file-panel-h 是同一套做法。 */
+  let lastStackHeight = null; // null = 还没写过，首轮必写
+  let resizeObserver = null;
+
+  function publishStackHeight() {
+    if (!host) return;
+    let height = 0;
+    try {
+      height = Math.round(host.getBoundingClientRect().height) || 0;
+    } catch {
+      height = 0;
+    }
+    const value = height > 0 ? `${height}px` : "0px";
+    if (value === lastStackHeight) return; // 值未变不重复写
+    lastStackHeight = value;
+    try {
+      document.documentElement.style.setProperty("--toast-stack-h", value);
+    } catch {
+      // 忽略：拿不到 document.documentElement 时只是不上报，不影响 toast 本身。
+    }
+  }
+
+  /** 下一帧再量：render 刚插完节点，本帧的 offsetHeight 还可能没结算。 */
+  function publishStackHeightSoon() {
+    if (!host) return;
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(publishStackHeight);
+    else publishStackHeight();
+  }
+
   function removeToast(approvalId) {
     const node = nodes.get(approvalId);
     if (!node) return;
     node.remove();
     nodes.delete(approvalId);
+    // 0.5.0-X1：栈变矮/空了也要立刻把归位告诉气泡列（关闭按钮不经过 render）。
+    publishStackHeightSoon();
   }
 
   function buildToast(approval) {
@@ -95,6 +131,7 @@ export default function createToastStack(elements) {
     if (snapshot.aiOpen === true) {
       clearAll();
       host.setAttribute("data-empty", "true");
+      publishStackHeightSoon();
       return;
     }
 
@@ -116,6 +153,8 @@ export default function createToastStack(elements) {
 
     if (pending.length === 0) host.setAttribute("data-empty", "true");
     else host.removeAttribute("data-empty");
+
+    publishStackHeightSoon();
   }
 
   /** agentStore 的快照不含 aiOpen：合并会话 store 的当前值后再渲染。 */
@@ -127,6 +166,20 @@ export default function createToastStack(elements) {
 
   return {
     init() {
+      // 先发布 0px：避免上一轮残留的值把气泡列顶在半空。
+      publishStackHeight();
+      if (host && typeof ResizeObserver === "function") {
+        resizeObserver = new ResizeObserver(() => publishStackHeight());
+        try {
+          resizeObserver.observe(host);
+        } catch {
+          resizeObserver = null;
+        }
+      }
+      // 视口变化时 toast 栈可能换行变高/变矮，兜底再量一次。
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("resize", publishStackHeight);
+      }
       unsubscribe = agentStore.subscribe(renderNow);
       if (sessionStore && typeof sessionStore.subscribe === "function") {
         unsubscribeSession = sessionStore.subscribe(renderNow);
@@ -138,6 +191,17 @@ export default function createToastStack(elements) {
       removeToast(approvalId);
     },
     dispose() {
+      if (resizeObserver) {
+        try {
+          resizeObserver.disconnect();
+        } catch {
+          // 忽略。
+        }
+        resizeObserver = null;
+      }
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("resize", publishStackHeight);
+      }
       if (unsubscribe) unsubscribe();
       unsubscribe = null;
       if (unsubscribeSession) unsubscribeSession();
