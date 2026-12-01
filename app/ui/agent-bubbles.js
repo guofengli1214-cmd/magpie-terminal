@@ -858,6 +858,35 @@ export default function createAgentBubbles(options = {}) {
   /** 已排队的「重新记几何」帧（pointermove 可能每毫秒都来，不能每次都扫一遍）。 */
   let memoFrame = 0;
   /**
+   * 0.5.0-X4：**指针手势进行中**（按下到抬起之间）。focusin 的滚动补偿据此让路。
+   *
+   * 为什么需要这个状态：鼠标点气泡头右侧的放大按钮时，浏览器的事件顺序是
+   * `pointerdown → mousedown → focusin(按钮) → pointerup → click`。旧代码在 focusin
+   * 里就同步改 `root.scrollTop`，内容整体上移，鼠标坐标没跟着变 —— pointerup 落在
+   * 位移后的正文上，浏览器不认为按钮被点过，放大层打不开（X3AV-V07 实测
+   * scrollJump 20 / 81 / 99px、realMouseOpened=false）。
+   *
+   * 清除时机（**这些事件里的任意一个**）：mouseup / pointercancel / touchcancel
+   * （root 与 window 都挂 capture，鼠标在列外松开也算），以及**任何按键**
+   * （见 onWindowKeyDown）—— 键盘用户 Tab 过来的那条路径必须照旧补偿，
+   * 而「鼠标在窗口外松开」收不到这些时，靠按键兜底清掉，绝不会把键盘路径一起卡死。
+   *
+   * 为什么不是「按下置位、抬起清零」这么简单（**触屏实测**，见
+   * .dispatch/0.5.0/x4/artifacts/touch-diag-*.json 的 D3_events）：
+   * 触屏的合成鼠标事件顺序与鼠标不同 ——
+   *   pointerdown(touch) → touchstart → pointerup → touchend → **mousedown → focusin**
+   *   → mouseup → click
+   * 也就是 **pointerup / touchend 都比 focusin 还早**。只在这两个上清，触屏点放大按钮时
+   * focusin 会看到「手势已结束」，照旧把按钮搬走（X4 首轮触屏探针 C2 实测 opened=false、
+   * 点后 scrollTop 从 0 跳到 216）。所以清除点必须落在 focusin **之后**：
+   *   * 鼠标：mouseup（focusin 之后）→ 清；
+   *   * 触屏：合成 mouseup（focusin 之后）→ 清；
+   *   * 触屏被滚动接管 / 指针被取消：pointercancel / touchcancel → 清（这时没有 focusin 了）；
+   *   * 兜底：任何按键 → 清。
+   * 这在 fake DOM / 没有 window 的环境里同样成立（root 上的那几个监听不依赖 window）。
+   */
+  let pointerGesture = false;
+  /**
    * 「展开之前」那一份几何 —— 专门留给**离开**时还原用。
    *
    * 为什么不能复用 anchorMemo：进入之后 anchorMemo 会被「展开后的几何」覆盖，
@@ -1045,14 +1074,39 @@ export default function createAgentBubbles(options = {}) {
     scheduleAnchor(leaveY);
   }
 
+  /** 指针按下：开始一次指针手势（capture 阶段，必须早于 focusin）。 */
+  function onPointerDownCapture() {
+    pointerGesture = true;
+  }
+
   /**
-   * 键盘焦点进来：把这条气泡滚进列的可见区。
+   * 手势结束：整轮合成事件跑完 / 指针被取消 / 任何键盘输入 ——
+   * 恢复「focusin 要补偿」的默认行为。
    *
-   * 为什么必须做：展开态整列内容能到 3000+px（40 条全展开），键盘用户从「底部那条」
-   * 往前 Tab 时，焦点会落在视口外 —— 屏幕上什么都没发生，他只能盲按。这里用**自己
-   * 算 scrollTop**，绝不用 scrollIntoView（那会连 `.main` 一起横向滚，问题 7 的老坑）。
+   * 只挂在**focusin 之后**的节点上（mouseup / pointercancel / touchcancel）与键盘；
+   * 特意**不**挂 pointerup / touchend —— 触屏上它们比 focusin 还早，在那清就等于没修
+   * （见 pointerGesture 的注释与 touch-diag 的 D3_events）。
+   */
+  function clearPointerGesture() {
+    pointerGesture = false;
+  }
+
+  /**
+   * 焦点进来：**键盘**把这条气泡滚进列的可见区；**指针**点的则一动不动。
+   *
+   * 为什么要补偿（原意图，必须保留）：展开态整列内容能到 3000+px（40 条全展开），
+   * 键盘用户从「底部那条」往前 Tab 时，焦点会落在视口外 —— 屏幕上什么都没发生，
+   * 他只能盲按。这里用**自己算 scrollTop**，绝不用 scrollIntoView（那会连 `.main`
+   * 一起横向滚，问题 7 的老坑）。
+   *
+   * 为什么指针手势中必须跳过（0.5.0-X4）：鼠标点放大按钮时 `pointerdown → mousedown →
+   * focusin` 在同一个手势里，这里一改 scrollTop，按钮就在 pointerup 之前被搬走，
+   * click 落在正文上 → 放大层打不开（见 pointerGesture 的注释与 X3AV-V07 证据）。
+   * 指针路径本来就不需要补偿：用户点哪儿就看着哪儿。
    */
   function onFocusIn(event) {
+    // 指针手势进行中 → 不搬滚动（否则会把刚按下的按钮搬离鼠标）。
+    if (pointerGesture) return;
     const target = event && event.target;
     if (!target || typeof target.closest !== "function") return;
     const bubble = target.closest(".agent-bubble");
@@ -1101,6 +1155,10 @@ export default function createAgentBubbles(options = {}) {
    */
   function onWindowKeyDown(event) {
     if (!event) return;
+    // 0.5.0-X4：只要是键盘在动，就说明「指针手势」即使残留也不该再挡补偿了
+    // （鼠标在窗口外 / 别的应用里松开时收不到 pointerup）。放在最前面：连 Alt+B 之外
+    // 的普通 Tab 也走这一行。
+    clearPointerGesture();
     if (!event.altKey) return;
     // AltGr（Windows 上同时带 ctrlKey）是**打字用的**组合键，不能当 Alt+B 抢走：
     // 不然德语 / 波兰语等布局里打一个括号就把焦点跳进气泡列了。
@@ -1166,6 +1224,13 @@ export default function createAgentBubbles(options = {}) {
   root.addEventListener("pointerenter", onPointerEnter);
   root.addEventListener("pointerleave", onPointerLeave);
   root.addEventListener("pointermove", onPointerMove);
+  // 0.5.0-X4：指针手势的两个端点 —— 按下 capture 置位，整轮合成事件跑完再清。
+  // 清除点必须**晚于 focusin**：触屏的 pointerup / touchend 都早于 focusin，在那清等于没修
+  // （见 pointerGesture 的注释）。mouseup / pointercancel / touchcancel 都在 focusin 之后。
+  root.addEventListener("pointerdown", onPointerDownCapture, true);
+  root.addEventListener("mouseup", clearPointerGesture, true);
+  root.addEventListener("pointercancel", clearPointerGesture, true);
+  root.addEventListener("touchcancel", clearPointerGesture, true);
   root.addEventListener("focusin", onFocusIn);
   root.addEventListener("scroll", onScroll, { passive: true });
   // 0.5.0 N6：Escape 回终端（冒泡到列容器这一层）。
@@ -1175,6 +1240,11 @@ export default function createAgentBubbles(options = {}) {
     // 0.5.0 N6：Alt+B 进气泡列。**capture** 阶段：xterm 对按键处理得很早，
     // 冒泡阶段容易被动过手脚的输入框吃掉，捕获阶段先看到最稳。
     window.addEventListener("keydown", onWindowKeyDown, true);
+    // 0.5.0-X4：鼠标可能在列外（甚至别处）松开 —— window 上收尾，手势状态才不会卡住。
+    // 与 root 上的三个保持同一套（同样都在 focusin 之后）。
+    window.addEventListener("mouseup", clearPointerGesture, true);
+    window.addEventListener("pointercancel", clearPointerGesture, true);
+    window.addEventListener("touchcancel", clearPointerGesture, true);
   }
 
   /* ---------------- 渲染 ---------------- */
@@ -1255,12 +1325,19 @@ export default function createAgentBubbles(options = {}) {
       root.removeEventListener("pointerenter", onPointerEnter);
       root.removeEventListener("pointerleave", onPointerLeave);
       root.removeEventListener("pointermove", onPointerMove);
+      root.removeEventListener("pointerdown", onPointerDownCapture, true);
+      root.removeEventListener("mouseup", clearPointerGesture, true);
+      root.removeEventListener("pointercancel", clearPointerGesture, true);
+      root.removeEventListener("touchcancel", clearPointerGesture, true);
       root.removeEventListener("focusin", onFocusIn);
       root.removeEventListener("scroll", onScroll);
       root.removeEventListener("keydown", onColumnKeyDown);
       if (typeof window !== "undefined" && window && typeof window.removeEventListener === "function") {
         window.removeEventListener("resize", onResize);
         window.removeEventListener("keydown", onWindowKeyDown, true);
+        window.removeEventListener("mouseup", clearPointerGesture, true);
+        window.removeEventListener("pointercancel", clearPointerGesture, true);
+        window.removeEventListener("touchcancel", clearPointerGesture, true);
       }
       // 0.5.0 N4：销毁时把列宽开关也清掉（节点马上会被移除，但状态别留在闭包外）。
       delete root.dataset.pinned;
@@ -1279,6 +1356,7 @@ export default function createAgentBubbles(options = {}) {
       preExpandMemo = null;
       preExpandY = null;
       pointerInside = false;
+      pointerGesture = false;
       if (cardZoom) cardZoom.close();
       rows.clear();
       // destroy() 是**唯一**清空 DOM 的地方（组件都销毁了，滚动位置无需保留），

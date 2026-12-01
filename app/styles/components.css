@@ -5258,8 +5258,9 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
   /* 0.5.0-X3A：窄窗收起态把放大按钮也收起来 —— 头右侧 24×24 按钮占掉 42px
      （按钮 24 + 一个 6px 间隙），在 380px 视口把「要你确认改文件」挤成两行
      （tagH 37.2，其余 6 条标签 18.6 单行；实测见
-     .dispatch/0.5.0/verify5/artifacts/x3-tag-wrap.json 的 x3_collapsed_badRows）。
-     只在 ≤480px 生效：宽窗收起态列宽 359px，标签本来就单行，行为零变化。
+     .dispatch/0.5.0/x3a/artifacts/x3-tag-wrap.json 的 x3_collapsed_badRows）。
+     只在 ≤480px 生效：宽窗收起态列宽 348px（main 1392 的 25%；悬停态才是 626.4 / 45%），
+     标签本来就单行，行为零变化。
      钉住态（键盘 Enter）不在此列 —— 那已是展开态，按钮必须还能用。
      抽屉里的 .card-zoom-btn 不受影响：选择器限定了 .agent-bubbles 祖先。 */
   [data-role="agent-bubbles"]:not(:hover):not(:focus-within):not([data-pinned="true"]) .card-zoom-btn {
