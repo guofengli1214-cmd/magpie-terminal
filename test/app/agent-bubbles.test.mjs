@@ -890,6 +890,33 @@ test("R7：气泡半透明（color-mix + transparent），段里没有颜色字�
   assert.match(blockOf(CSS_STRIPPED, '.agent-bubble[data-kind="human"]'), /color-mix\(in srgb,/);
 });
 
+/* ====================================== 0.5.0-X5：气泡不许把滚轮吃掉 */
+
+// 注：blockOf(CSS_STRIPPED, ".agent-bubble") 用的是 /\.agent-bubble\s*\{/，只会拼进
+// 「.agent-bubble」本体与「.agent-bubbles:not(…) .agent-bubble」收起态内边距这两条，
+// 不会把 .agent-bubble[data-kind=…] 那几段带进来（已核对：本轮改前改后都是 2 条）。
+// 那两条都没有 overscroll-behavior，所以下面的断言看的确实是本体那一条。
+
+test("X5-1：气泡自己不许把滚轮吃掉（overscroll-behavior 不能是 contain）", () => {
+  const bubbleBlock = blockOf(CSS_STRIPPED, ".agent-bubble");
+  assert.ok(bubbleBlock.length > 0, "缺少 .agent-bubble 规则");
+  assert.equal(
+    /overscroll-behavior(-y)?\s*:\s*contain/.test(bubbleBlock),
+    false,
+    "气泡不许写 overscroll-behavior: contain —— 内容没溢出时它会把滚轮吃掉且不冒泡给列（实测合计 0px）",
+  );
+  assert.match(bubbleBlock, /overscroll-behavior\s*:\s*auto/, "必须显式 auto");
+  // 前提不变：气泡仍是自己的滚动容器，长气泡不许顶出整列。
+  assert.match(bubbleBlock, /overflow-y:\s*auto/);
+  assert.match(bubbleBlock, /max-height:\s*56vh/);
+});
+
+test("X5-2：列自己的 contain 必须留着（否则列滚到头会去滚 .main）", () => {
+  const rootBlock = blockOf(CSS_STRIPPED, ".agent-bubbles");
+  assert.ok(rootBlock.length > 0, "缺少 .agent-bubbles 规则");
+  assert.match(rootBlock, /overscroll-behavior\s*:\s*contain/);
+});
+
 /* ======================================== 0.5.0-X4：指针 / 键盘的焦点区分 */
 
 /**
