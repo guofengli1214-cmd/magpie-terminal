@@ -115,6 +115,126 @@ export async function listViaClient(client, dirPath) {
   }
 }
 
+/**
+ * 远程路径归一化：把「各服务端自己的写法」收敛成项目内部统一的一种。
+ *
+ * 为什么需要它：`realpath(".")` 的返回值不止一种形态 ——
+ * - OpenSSH for Windows 会在 Windows 绝对路径前多一个前导斜杠：`/C:/Users/x`；
+ * - POSIX 主机给的就是 `"/home/user"`，原样可用。
+ *
+ * 规则（**不猜的不动**）：
+ * 1. `/C:/…`、`/C:\…`（一个斜杠 + 盘符 + 分隔符）→ 去掉前导斜杠，反斜杠统一成正斜杠：
+ *    `/C:/Users/x` → `C:/Users/x`。去掉前导斜杠是因为它只是 OpenSSH 的怪癖表达，
+ *    不是真的根目录；`C:/…` 形态实测能被 readdir/stat 正常接受。
+ * 2. POSIX 绝对路径 `/home/user`、`/root` → 原样返回（**不动**）。
+ * 3. UNC（`//server/share`、`\\server\share`）以及任何认不出来的形态 → `null`：
+ *    宁可不设 cwd（界面显示 `~`），也不要给下游一个坏路径。
+ *
+ * 末尾的 `/`（或 `\`）一律去掉，除了根 `/` 和 `C:/` 本身。
+ *
+ * @param {unknown} resolved
+ * @returns {string|null}
+ */
+export function normalizeRemotePath(resolved) {
+  if (typeof resolved !== "string") return null;
+  // 控制字符/空白一律先清掉：某些服务端会在结果里塞 CRLF。
+  let p = resolved.replace(/[\r\n\t]/g, "").trim();
+  if (p.length === 0) return null;
+
+  // 反斜杠统一成正斜杠，后面只处理正斜杠一种形态。
+  p = p.replace(/\\/g, "/");
+
+  // 打头的双斜杠是 UNC（`//server/share`）；单斜杠 + 盘符是 OpenSSH for Windows。
+  if (p.startsWith("//")) return null;
+  if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+
+  // 去掉末尾分隔符（根 `/` 与盘根 `C:/` 保留）。
+  if (!/^\/$/.test(p) && !/^[A-Za-z]:\/$/.test(p)) p = p.replace(/\/+$/, "");
+
+  if (/^[A-Za-z]:\//.test(p)) return p;
+  if (/^\//.test(p)) return p;
+  return null;
+}
+
+/**
+ * 在已建好的 SSH 连接上开一个 SFTP 会话、问一次 realpath、关掉。
+ *
+ * 为什么用 SFTP 的 realpath 而不是远程跑 `pwd`/`cd`：
+ * SFTP 是文件传输 subsystem，**不启动任何 shell 进程**。远程是 Windows（默认 shell
+ * 是 cmd.exe）时，`exec` 每条命令都会让 sshd 起一个 cmd.exe；Windows Terminal 去
+ * 接管这个毫秒级就退出的控制台时抢不到管道，会弹 `0x800700e8(ERROR_NO_DATA)` 错误框。
+ * realpath 走的是同一条 SSH 连接上的 SFTP 通道，从源头上不产生那个控制台。
+ *
+ * 和 `listViaClient` 一样：一次调用一条通道，`finally` 里 `end()`，不做连接池。
+ * 失败一律 reject（带 code），由调用方决定是否吞掉。
+ *
+ * 超时是一个**总预算**（open 通道 + realpath 都算在内），不是两个各自 3s：
+ * sshd 卡在 subsystem 握手时 `client.sftp()` 的回调根本不会来，所以计时必须在
+ * `openSftp()` **之前**开始；超时那一刻若通道已经（或后来）开出来，也要 end() 掉，
+ * 否则会在建连路径上漏一条通道。
+ *
+ * @param {import("ssh2").Client} client
+ * @param {string} [target] 默认 `.`（登录目录）
+ * @param {number} [timeoutMs] 默认 3000（CWD_PROBE_TIMEOUT_MS）
+ */
+export async function realpathViaClient(client, target = ".", timeoutMs = 3000) {
+  /** @type {import("ssh2").SFTPWrapper|null} */
+  let sftp = null;
+  let settled = false;
+  let timer = null;
+
+  const closeSftp = () => {
+    if (!sftp) return;
+    const channel = sftp;
+    sftp = null; // 幂等：超时和 finally 都会调，只 end 一次。
+    try {
+      channel.end();
+    } catch {
+      // 忽略。
+    }
+  };
+
+  const work = (async () => {
+    const channel = await openSftp(client);
+    sftp = channel;
+    // 超时已经先到了（race 已 settled）：新开出来的通道当场关掉，不留着。
+    if (settled) {
+      closeSftp();
+      return null;
+    }
+    return await new Promise((resolve, reject) => {
+      channel.realpath(target, (err, resolved) => {
+        if (err) {
+          const wrapped = sftpError("SFTP_REALPATH_FAILED", "问不到远程的当前目录。");
+          wrapped.cause = err || null;
+          reject(wrapped);
+          return;
+        }
+        resolve(typeof resolved === "string" ? resolved : null);
+      });
+    });
+  })();
+  // 先挂一个空 catch：超时后 work 的失败已经没人等了，不接会变成
+  // unhandledRejection 把进程搞挂（终端应用里等于崩溃）。
+  work.catch(() => {});
+
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      settled = true;
+      reject(sftpError("SFTP_REALPATH_TIMEOUT", "问远程当前目录超时。"));
+      closeSftp();
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    settled = true;
+    if (timer) clearTimeout(timer);
+    closeSftp();
+  }
+}
+
 /* ------------------------------------------------------------------ *
  * 读写操作（TASK-V4-G §5.4）
  *
