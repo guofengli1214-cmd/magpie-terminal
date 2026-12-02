@@ -851,6 +851,16 @@ export default function createAgentBubbles(options = {}) {
    */
   /** 鼠标是不是在列上（pointerenter/leave 维护）。 */
   let pointerInside = false;
+  /**
+   * 0.5.0-X6：「指针当前指向的那一条气泡」（只它展开，其余仍只显示标签行）。
+   *
+   * 为什么不用 CSS `:hover`：`:hover` 只能挂在列上（`.agent-bubbles:hover` 会让
+   * **整列 15 条一起展开**，目标条被挤走、按钮跑出屏幕，实测 dy 524 / approve
+   * y=1487），而单条 `:hover` 又覆盖不到「鼠标压在气泡之间的缝隙里」这一情形。
+   * 所以用 `pointerover` 在 JS 里挑出真正被指到的那一条，写到 `data-open` 上，
+   * CSS 只认 `[data-open="true"]`。缝隙上的 pointerover 目标不是气泡 → 不动。
+   */
+  let openNode = null;
   /** 提前记下的一整列几何：{ positions: [{node, top, bottom}], scrollTop }。 */
   let anchorMemo = null;
   /** 已排队的补偿帧（连发 enter/leave 时只补一次，避免两次补偿叠加）。 */
@@ -1060,6 +1070,9 @@ export default function createAgentBubbles(options = {}) {
 
   function onPointerLeave(event) {
     pointerInside = false;
+    // 0.5.0-X6：先收回「单条展开」，再排锚点还原 —— 反过来的话还原那一帧会先把
+    // 位置补回去，紧接着 reveal 又把展开的那条顶进来，用户看到的是列自己跳一下。
+    clearOpenBubble();
     const leaveY = event && Number.isFinite(event.clientY) ? event.clientY : undefined;
     const restore = preExpandMemo;
     const restoreY = preExpandY;
@@ -1104,6 +1117,105 @@ export default function createAgentBubbles(options = {}) {
    * click 落在正文上 → 放大层打不开（见 pointerGesture 的注释与 X3AV-V07 证据）。
    * 指针路径本来就不需要补偿：用户点哪儿就看着哪儿。
    */
+  /* ---------------- 单条展开（0.5.0-X6） ---------------- */
+
+  function isPinned(node) {
+    return !!node && node.dataset && node.dataset.pinned === "true";
+  }
+
+  /**
+   * 扣上一条的展开态：`data-open` 与 `aria-expanded` 一起同步。
+   *
+   * 钉住的节点即使 `data-open` 被摘掉，也必须保持 `aria-expanded="true"` ——
+   * 它视觉上仍然是展开的（pinned 那两条 CSS 压过收起态），说成 false 就是骗读屏用户。
+   */
+  function markExpanded(node, expanded) {
+    if (!node) return;
+    if (expanded) {
+      node.dataset.open = "true";
+      node.setAttribute("aria-expanded", "true");
+      return;
+    }
+    delete node.dataset.open;
+    node.removeAttribute("data-open");
+    node.setAttribute("aria-expanded", isPinned(node) ? "true" : "false");
+  }
+
+  /**
+   * 只展开指针指向的那一条（其余 14 条仍只显示标签行）。
+   *
+   * 同一时刻列里只允许一条带 `data-open`：旧的那条先收回去，新的那条再展开，
+   * 然后把它滚进列的可视区（展开后它可能比列还高 / 落在列下沿之外）。
+   */
+  function setOpenBubble(node) {
+    if (node === openNode) return;
+    if (openNode) markExpanded(openNode, false);
+    openNode = node || null;
+    if (!openNode) return;
+    markExpanded(openNode, true);
+    scheduleReveal(openNode);
+  }
+
+  /** 指针离开列：所有 `data-open` 一律清掉，回到全部收起的标签态。 */
+  function clearOpenBubble() {
+    if (openNode) markExpanded(openNode, false);
+    openNode = null;
+  }
+
+  /**
+   * 把刚展开的那一条滚进列的可视区（**只**滚「刚好够看见」+8px 余量）。
+   *
+   * 绝不用 `scrollIntoView`：它会把 `.main` 一起横向滚（问题 7 的老坑，onFocusIn
+   * 的注释里已经写过一次）。用 raf 等一帧，等展开后的布局稳定再量。
+   */
+  function scheduleReveal(node) {
+    if (!node || typeof node.getBoundingClientRect !== "function") return;
+    const raf =
+      typeof requestAnimationFrame === "function" ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+    /**
+     * 实测（x6/artifacts/dbg-frames.json）：一次指针进入会先派 `pointerover` 再派
+     * `pointerenter`，于是 reveal 的帧 **排在** D3 锚点补偿帧**前面** —— 同一帧里
+     * reveal 写 scrollTop=725，紧接着锚点补偿又写回 520，展开的那条就被顶到列外
+     * （按钮 top=967 > root.bottom=810）。
+     * 所以有补偿在排队时**让一帧**：等锚点先把它那把“位置不乱”扣好，下一帧再滚。
+     * 鼠标下方本来就在列中段的那条不需要滚（P1 dy=0 靠的就是这个）。
+     */
+    const tick = () => {
+      if (destroyed || openNode !== node) return;
+      if (anchorFrame) {
+        raf(tick);
+        return;
+      }
+      if (typeof root.getBoundingClientRect !== "function") return;
+      const nr = node.getBoundingClientRect();
+      const rr = root.getBoundingClientRect();
+      if (!nr || !rr) return;
+      const height = Number(nr.height);
+      if (!height) return;
+      const bottom = Number(nr.bottom);
+      const top = Number(nr.top);
+      if (!Number.isFinite(bottom) || !Number.isFinite(top)) return;
+      if (bottom > Number(rr.bottom) - 4) root.scrollTop += bottom - Number(rr.bottom) + 8;
+      else if (top < Number(rr.top) + 4) root.scrollTop += top - Number(rr.top) - 8;
+    };
+    raf(tick);
+  }
+
+  /**
+   * 指针进到列里：挑出**真正被指到的那一条**展开。
+   *
+   * 用 `pointerover`（不是 `pointermove`）：over 在「进入一个新元素」时才派发，
+   * 拖选正文 / 在气泡内部移动都不会不断触发，不会把兄弟气泡抢着展开。
+   * 目标不是气泡（= 排在缝隙 / 列 padding 上）时**什么都不做** —— 不抖、不清空。
+   */
+  function onPointerOver(event) {
+    const target = event && event.target;
+    if (!target || typeof target.closest !== "function") return;
+    const bubble = target.closest(".agent-bubble");
+    if (!bubble || !root.contains(bubble)) return;
+    setOpenBubble(bubble);
+  }
+
   function onFocusIn(event) {
     // 指针手势进行中 → 不搬滚动（否则会把刚按下的按钮搬离鼠标）。
     if (pointerGesture) return;
@@ -1224,6 +1336,8 @@ export default function createAgentBubbles(options = {}) {
   root.addEventListener("pointerenter", onPointerEnter);
   root.addEventListener("pointerleave", onPointerLeave);
   root.addEventListener("pointermove", onPointerMove);
+  // 0.5.0-X6：指针进了哪一条气泡 → 只展开那一条（缝隙上的目标不是气泡，什么也不做）。
+  root.addEventListener("pointerover", onPointerOver);
   // 0.5.0-X4：指针手势的两个端点 —— 按下 capture 置位，整轮合成事件跑完再清。
   // 清除点必须**晚于 focusin**：触屏的 pointerup / touchend 都早于 focusin，在那清等于没修
   // （见 pointerGesture 的注释）。mouseup / pointercancel / touchcancel 都在 focusin 之后。
@@ -1303,6 +1417,10 @@ export default function createAgentBubbles(options = {}) {
 
     if (atBottom) root.scrollTop = root.scrollHeight;
 
+    // 0.5.0-X6：行被丢弃 / 重建后，指针指向的那条可能已经不在 DOM 里。
+    // 只把标记清掉（不碰 scrollTop）—— 下一次 pointerover 会重新置位。
+    if (openNode && !root.contains(openNode)) openNode = null;
+
     // 0.5.0 N4：行增删之后对一次根节点的钉住开关 —— 被丢弃 / 重建的气泡不许把
     // 「整列 45%」这件事留脏（列宽 45% 但没有钉住的气泡就是纯亏）。
     syncPinnedState();
@@ -1325,6 +1443,9 @@ export default function createAgentBubbles(options = {}) {
       root.removeEventListener("pointerenter", onPointerEnter);
       root.removeEventListener("pointerleave", onPointerLeave);
       root.removeEventListener("pointermove", onPointerMove);
+      // 0.5.0-X6：单条展开的监听与状态一并清掉（闭包不留在页面上）。
+      root.removeEventListener("pointerover", onPointerOver);
+      openNode = null;
       root.removeEventListener("pointerdown", onPointerDownCapture, true);
       root.removeEventListener("mouseup", clearPointerGesture, true);
       root.removeEventListener("pointercancel", clearPointerGesture, true);
@@ -1379,5 +1500,16 @@ export default function createAgentBubbles(options = {}) {
     },
     /** 测试钩子：键盘切固定展开时的唯一入口（与真实 keydown 走同一个函数）。 */
     setPinned: (node, pinned) => setPinned(node, pinned),
+    /**
+     * 0.5.0-X6 测试钩子：单条展开状态机的唯一入口（fake DOM 里没有真 hover）。
+     * `set`/`clear` 与真实的 pointerover/pointerleave 走同一套函数。
+     */
+    open: {
+      set: (node) => setOpenBubble(node),
+      clear: () => clearOpenBubble(),
+      get node() {
+        return openNode;
+      },
+    },
   };
 }

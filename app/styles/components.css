@@ -4958,6 +4958,10 @@ html[data-files-open="true"] .command-orb {
   max-height: calc(100% - 110px - var(--toast-stack-h, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* 0.5.0-X6：关掉滚动锚定。展开/收起会改内容高度，Chrome 的滚动锚定会顺手改
+     scrollTop 去「保持画面不动」，那和下面 JS 的单条展开 / 锚点补偿互相打架
+     （实测 S1：只加这一条就把目标条的 dy 从 524 压到 0）。 */
+  overflow-anchor: none;
   padding: 2px;
   pointer-events: auto;
 }
@@ -5002,6 +5006,9 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
      再按浏览器原生滚动链交给列。列的 contain（4960 行）保留，它挡的是列滚到头
      继续滚 .main。 */
   overscroll-behavior: auto;
+  /* 0.5.0-X6：单条气泡自己也不做滚动锚定 —— 它展开时高度暴涨，锚定会把列里的
+     其它气泡挪走，用户看到的就是「整列在闪」。 */
+  overflow-anchor: none;
 }
 .agent-bubble[data-kind="human"] {
   background: color-mix(in srgb, var(--term-selection) 72%, transparent);
@@ -5052,14 +5059,25 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
   color: var(--term-fg-2);
 }
 
-/* 收起态：正文与操作按钮一个字都不露（需求原话「只展示消息类型」）。 */
-.agent-bubbles:not(:hover):not(:focus-within) .bubble-body { display: none; }
-.agent-bubbles:not(:hover):not(:focus-within) .bubble-actions { display: none; }
-.agent-bubbles:not(:hover):not(:focus-within) .agent-bubble { padding: 3px 8px; }
+/* 0.5.0-X6：收起/展开从「列级 hover」下放到「单条级」——
+   只有指针真正指到的那一条展开，其余保持标签行，整列不再重排（实测 dy 524 → 0）。
+   收起态写在 .agent-bubble 主块之后：否则主块的 padding:6px 8px 会盖掉 3px 8px。 */
+.agent-bubble .bubble-body { display: none; }
+.agent-bubble .bubble-actions { display: none; }
+.agent-bubble { padding: 3px 8px; }
 
-/* 展开态：display:block 显式打开正文（范围比收起态那条大，写在后面对冲不掉也不影响）。 */
-.agent-bubbles:hover .bubble-body,
-.agent-bubbles:focus-within .bubble-body { display: block; }
+/* 三个展开开关：指针指向(data-open，JS 维护) / 键盘焦点 / 钉住。 */
+.agent-bubble[data-open="true"] .bubble-body,
+.agent-bubble:focus-within .bubble-body,
+.agent-bubble[data-pinned="true"] .bubble-body { display: block; }
+
+.agent-bubble[data-open="true"] .bubble-actions,
+.agent-bubble:focus-within .bubble-actions,
+.agent-bubble[data-pinned="true"] .bubble-actions { display: flex; }
+
+.agent-bubble[data-open="true"],
+.agent-bubble:focus-within,
+.agent-bubble[data-pinned="true"] { padding: 6px 8px; }
 
 /* 0.5.0 D4：键盘路径。
    收起态里唯一能聚焦的是气泡自己（按钮在 display:none 的 .bubble-actions 里），
@@ -5083,8 +5101,11 @@ html[data-files-open="true"] .agent-bubbles { bottom: calc(var(--file-panel-h, 2
    气泡里没有单独的「悬停查看」提示元素（上线提示只有一个原生 title 属性，触屏上
    系统自己会忽略），所以这里只需要把正文打开这一件事。 */
 @media (hover: none) {
-  .bubble-body { display: block; }
-  .bubble-actions { display: flex; }
+  /* 0.5.0-X6：收起态下放到单条级后特异性变成 (0,2,0)，与这里相同 —— 靠文件顺序
+     （媒体块在后面）胜出。padding 那条必须一起写，否则触屏永远停在 3px 内边距。 */
+  .agent-bubble .bubble-body { display: block; }
+  .agent-bubble .bubble-actions { display: flex; }
+  .agent-bubble { padding: 6px 8px; }
 }
 
 .bubble-actions {
