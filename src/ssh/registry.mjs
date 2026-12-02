@@ -9,13 +9,16 @@
 //   连上后才 emit session.created；失败走 session.failed。
 // - 写入归一化：前端发什么换行都行，这里统一成 CRLF（Windows sshd 用 cmd.exe 时
 //   只认 \r\n，光 \n 不回显；Linux 远端 \r\n 就是回车，同样正确）。
-// - cwd 是「远程」的：连上后跑一次 pwd/cd 取，取不到显示 `~`。
+// - cwd 是「远程」的：连上后用 SFTP 的 realpath 问一次，取不到显示 `~`。
+//   （**不要**改回远程跑 `pwd`/`cd`：Windows 远端每条 exec 都会起一个 cmd.exe，
+//   Windows Terminal 接管不了这种毫秒级退出的控制台，会弹 0x800700e8 错误框。
+//   详见 probeRemoteCwd 的注释。）
 
 import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
 import { getHostRecord, lookupKnownHost, readSecret, touchHost } from "../config/store.mjs";
-import { connectClient, execCommand, mapSshError, openShell, probeHostKey } from "./client.mjs";
-import { listViaClient } from "./sftp.mjs";
+import { connectClient, mapSshError, openShell, probeHostKey } from "./client.mjs";
+import { listViaClient, normalizeRemotePath, realpathViaClient } from "./sftp.mjs";
 import { createOsc7Scanner, decodeOsc7 } from "./osc7.mjs";
 
 export const MIN_COLS = 20;
@@ -64,22 +67,34 @@ export function credentialAvailable(host, secret) {
   );
 }
 
-/** 把 exec 的输出变成一行可展示的 cwd；失败/空 → null。 */
-async function probeRemoteCwd(client) {
-  for (const command of ["pwd", "cd"]) {
-    try {
-      const { stdout, code } = await execCommand(client, command, CWD_PROBE_TIMEOUT_MS);
-      if (code !== 0 && code !== null) continue;
-      const first = String(stdout || "")
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find((line) => line.length > 0);
-      if (first && /^([A-Za-z]:[\\/]|\/|~)/.test(first)) return first;
-    } catch {
-      // 命令不存在（Windows 的 pwd）→ 试下一个。
-    }
+/**
+ * 探测远程当前目录。
+ *
+ * 用 SFTP 的 `realpath(".")`，**不再远程执行 shell 命令**：
+ * SFTP 是文件传输 subsystem，不启动任何 shell 进程；旧实现跑 `pwd`/`cd` 时，
+ * Windows 远端的 sshd 会为每条 exec 起一个 cmd.exe，终端宿主（如 Windows Terminal）
+ * 去接管这个毫秒级就退出的新控制台会报 ERROR_NO_DATA(232)，弹出「出现错误
+ * 2147942632 (0x800700e8)」窗口。换成 realpath 后弹窗从源头消失。
+ *
+ * 返回契约（下游依赖，不要改）：
+ * - 成功 → `/home/user` 或 `C:/Users/x`（无末尾分隔符）；
+ * - 失败（SFTP 不可用 / realpath 报错 / 超时 / 认不出的形态）→ `null`，
+ *   **绝不抛异常**（调用方没有 try/catch，探不到就显示 `~`）。
+ *
+ * @param {import("ssh2").Client} client
+ * @returns {Promise<string|null>}
+ */
+export async function probeRemoteCwd(client) {
+  try {
+    // 超时（CWD_PROBE_TIMEOUT_MS）在 realpathViaClient 里落地：它在超时那一刻
+    // 会把 SFTP 通道也 end() 掉，比只在这里 race 更干净。
+    const resolved = await realpathViaClient(client, ".", CWD_PROBE_TIMEOUT_MS);
+    return normalizeRemotePath(resolved);
+  } catch {
+    // SFTP 打不开 / realpath 失败 / 超时 / 老 sshd 没开 sftp subsystem → 不设 cwd。
+    // 绝不抛：调用方（create / listFiles）没有 try/catch，抛出去会把建连带崩。
+    return null;
   }
-  return null;
 }
 
 export class RemoteRegistry extends EventEmitter {
