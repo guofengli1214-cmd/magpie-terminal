@@ -1080,19 +1080,29 @@ test("新增12（0.5.0-X4）：手势状态不会卡死（按键 / 列外松开 
 
 /* ================================================= 0.5.0 新增：收起 / 展开 */
 
-test("新增1：收起态把正文与按钮藏起来（display:none），并收紧气泡内边距", () => {
-  const hidden = ".agent-bubbles:not(:hover):not(:focus-within) .bubble-body";
+test("新增1（0.5.0-X6 改写）：收起态把正文与按钮藏起来（display:none），并收紧气泡内边距", () => {
+  // X6：收起/展开从「列级 hover」下放到「单条级」—— 原断言取的是
+  // `.agent-bubbles:not(:hover):not(:focus-within) X`，那套选择器已按设计删除。
+  const hidden = ".agent-bubble .bubble-body";
   assert.match(blockOf(CSS_STRIPPED, hidden), /display:\s*none/, "收起态必须藏正文");
   assert.match(
-    blockOf(CSS_STRIPPED, ".agent-bubbles:not(:hover):not(:focus-within) .bubble-actions"),
+    blockOf(CSS_STRIPPED, ".agent-bubble .bubble-actions"),
     /display:\s*none/,
     "收起态必须藏按钮",
   );
   assert.match(
-    blockOf(CSS_STRIPPED, ".agent-bubbles:not(:hover):not(:focus-within) .agent-bubble"),
+    blockOf(CSS_STRIPPED, ".agent-bubble"),
     /padding:\s*3px 8px/,
     "收起态要收紧内边距（高度约 18–22px）",
   );
+  assert.ok(
+    !/\.agent-bubbles:not\(:hover\)/.test(SECTION_CODE),
+    "列级收起态必须已经下放到单条级",
+  );
+  // 三个展开开关都必须在位（指针指向 / 键盘焦点 / 钉住）。
+  assert.match(SECTION_CODE, /\.agent-bubble\[data-open="true"\] \.bubble-body/);
+  assert.match(SECTION_CODE, /\.agent-bubble:focus-within \.bubble-body/);
+  assert.match(SECTION_CODE, /\.agent-bubble\[data-pinned="true"\] \.bubble-body/);
 });
 
 test("新增1b（0.5.0-X3A）：窄窗收起态把放大按钮藏起来（「要你确认改文件」才不折行）", () => {
@@ -1141,9 +1151,12 @@ test("新增3：气泡段 0 处 transition / animation / @keyframes", () => {
   assert.equal(/@keyframes/.test(SECTION_CODE), false, "气泡段不许有 @keyframes");
 });
 
-test("新增3b：展开态把正文显式打开（display:block，含 :focus-within）", () => {
+test("新增3b（0.5.0-X6 改写）：展开态把正文显式打开（display:block，含 :focus-within / 钉住）", () => {
   assert.match(
-    blockOf(CSS_STRIPPED, ".agent-bubbles:hover .bubble-body,\n.agent-bubbles:focus-within .bubble-body"),
+    blockOf(
+      CSS_STRIPPED,
+      '.agent-bubble[data-open="true"] .bubble-body,\n.agent-bubble:focus-within .bubble-body,\n.agent-bubble[data-pinned="true"] .bubble-body',
+    ),
     /display:\s*block/,
     "展开态必须显式 display:block",
   );
@@ -1168,6 +1181,126 @@ test("新增3b：展开态把正文显式打开（display:block，含 :focus-wit
   assert.match(blockOf(CSS_STRIPPED, ".bubble-md p"), /margin:/);
   assert.match(blockOf(CSS_STRIPPED, ".bubble-md code"), /font-family:\s*var\(--term-mono\)/);
   assert.match(blockOf(CSS_STRIPPED, ".bubble-diff"), /font-family:\s*var\(--term-mono\)/);
+});
+
+/* ================================= 0.5.0-X6：单条展开（指针路径）状态机 */
+
+test("X6-指针路径：只展开指针指向的那一条，同一时刻只允许一条 data-open", async () => {
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(
+      snapshot({
+        turns: [
+          {
+            round: 1,
+            question: "查一下仓库状态",
+            summary: "",
+            streamText: "",
+            steps: [
+              { stepId: "st-1", index: 0, kind: "command", status: "done", command: "ls", output: "" },
+              { stepId: "st-2", index: 1, kind: "command", status: "done", command: "git status", output: "" },
+            ],
+          },
+        ],
+      }),
+    );
+    const nodes = root.querySelectorAll(".agent-bubble");
+    assert.ok(nodes.length >= 3, "至少三条气泡才能验「只展开一条」");
+    const second = nodes[1];
+    const third = nodes[2];
+
+    // ① 展开第 2 条：data-open / aria-expanded / 钩子三者一致。
+    assert.equal(typeof bubble.open, "object", "必须暴露 X6 测试钩子");
+    bubble.open.set(second);
+    assert.equal(second.dataset.open, "true");
+    assert.equal(second.getAttribute("aria-expanded"), "true");
+    assert.equal(bubble.open.node, second);
+
+    // ② 再展开第 3 条：第 2 条必须被收回，列里只允许一条带 data-open。
+    bubble.open.set(third);
+    assert.equal(second.dataset.open, undefined, "旧的那条必须被收回（属性整个删掉）");
+    assert.equal(second.getAttribute("data-open"), null);
+    assert.equal(second.getAttribute("aria-expanded"), "false");
+    assert.equal(third.dataset.open, "true");
+    assert.equal(third.getAttribute("aria-expanded"), "true");
+    assert.equal(bubble.open.node, third);
+    const openCount = nodes.filter((node) => node.dataset.open === "true").length;
+    assert.equal(openCount, 1, "同一时刻只允许一条带 data-open");
+
+    // ③ clear()：回到全部收起的标签态。
+    bubble.open.clear();
+    assert.equal(bubble.open.node, null);
+    for (const node of nodes) assert.equal(node.dataset.open, undefined);
+  } finally {
+    fake.restore();
+  }
+});
+
+test("X6-指针路径：展开后把这一条滚进列的可视区（不用 scrollIntoView）", async () => {
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(
+      snapshot({
+        turns: [
+          {
+            round: 1,
+            question: "查一下仓库状态",
+            summary: "",
+            streamText: "",
+            steps: [
+              { stepId: "st-1", index: 0, kind: "command", status: "done", command: "ls", output: "" },
+              { stepId: "st-2", index: 1, kind: "command", status: "done", command: "git status", output: "" },
+            ],
+          },
+        ],
+      }),
+    );
+    const node = root.querySelectorAll(".agent-bubble")[2];
+    // 列：视口 0..800；这一条展开后跑到 300..900 —— 下半截在列外。
+    root._rect = { top: 0, bottom: 800, left: 0, right: 200, width: 200, height: 800 };
+    node._rect = { top: 300, bottom: 900, left: 0, right: 200, width: 200, height: 600 };
+    bubble.open.set(node);
+    // 等一个 raf（fake DOM 里退化成 setTimeout，留 20ms 足够）。
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(root.scrollTop >= 100, `应当滚到 108（900-800+8），实际 ${root.scrollTop}`);
+    // 绝不用 scrollIntoView（会把 .main 一起横滚，问题 7 的老坑）。
+    assert.equal(/scrollIntoView/.test(BUBBLES_CODE), false, "不许用 scrollIntoView");
+  } finally {
+    fake.restore();
+  }
+});
+
+test("X6-指针路径：钉住的气泡被收回后 aria-expanded 仍为 true（钉住就是常展开）", async () => {
+  const fake = installFakeDocument();
+  try {
+    const { bubble, root } = await mountBubbles();
+    bubble.render(snapshot());
+    const node = root.children[0];
+
+    bubble.setPinned(node, true);
+    bubble.open.set(node);
+    assert.equal(node.dataset.open, "true");
+    assert.equal(node.getAttribute("aria-expanded"), "true");
+
+    bubble.open.clear();
+    assert.equal(bubble.open.node, null);
+    assert.equal(node.dataset.open, undefined, "data-open 照样要清");
+    assert.equal(
+      node.getAttribute("aria-expanded"),
+      "true",
+      "钉住的节点视觉上仍展开，说成 false 就是骗读屏用户",
+    );
+
+    // 取消钉住之后，真正的收起态才允许报 false。
+    bubble.setPinned(node, false);
+    bubble.open.set(node);
+    bubble.open.clear();
+    assert.equal(node.getAttribute("aria-expanded"), "false");
+  } finally {
+    fake.restore();
+  }
 });
 
 /* ================================================ 0.5.0 新增：增量渲染 */

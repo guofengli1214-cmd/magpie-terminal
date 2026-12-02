@@ -39,6 +39,25 @@ function blockOf(css, selector) {
   return [...css.matchAll(new RegExp(`${escaped}\\s*\\{([\\s\\S]*?)\\}`, "g"))].map((m) => m[1]).join("\n");
 }
 
+/**
+ * 0.5.0-X6：从 `from`（一个 `{`）开始按大括号配平，返回配对的 `}` 下标（找不到就 -1）。
+ *
+ * 为什么需要：`@media (hover: none)` 里现在嵌了三条规则，原来「找第一个 \n}」
+ * 的切法会在第一条内层规则处提前截断，后面的断言就看不到真代码了。
+ */
+function matchingBrace(text, from) {
+  let depth = 0;
+  for (let i = from; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 /** 气泡段正文（段头逐字，与 agent-bubbles.test.mjs 的 bubbleSection() 同一算法）。 */
 const SECTION_MARKER =
   "/* =====================================================================\n * 气泡列（0.4.0 需求 4/5：抽屉收起时 AI 过程贴终端右侧显示）";
@@ -413,9 +432,10 @@ test("D4-7：CSS 有 [data-pinned=\"true\"] 的两条展开规则，且特异性
     /display:\s*flex/,
     "钉住的气泡必须显式打开按钮",
   );
-  // 收起态那两条是 `.agent-bubbles:not(:hover):not(:focus-within) X`（0,4,0）——
-  // 钉住这条如果只有 0,3,0 就会被它盖回去（这正是我第一次写错的地方）。
-  const hiddenBody = blockOf(CSS_STRIPPED, ".agent-bubbles:not(:hover):not(:focus-within) .bubble-body");
+  // 0.5.0-X6：收起态从「列级 hover」下放到「单条级」—— 原断言取的是
+  // `.agent-bubbles:not(:hover):not(:focus-within) .bubble-body`（0,4,0），
+  // 那套选择器已按设计删除，改成单条收起态 `.agent-bubble .bubble-body`（0,2,0）。
+  const hiddenBody = blockOf(CSS_STRIPPED, ".agent-bubble .bubble-body");
   assert.match(hiddenBody, /display:\s*none/, "收起态仍然要藏正文");
   const pinnedSelector = '.agent-bubbles .agent-bubble[data-pinned="true"] .bubble-body';
   const specificity = (selector) => {
@@ -424,8 +444,8 @@ test("D4-7：CSS 有 [data-pinned=\"true\"] 的两条展开规则，且特异性
     return classes + attrs;
   };
   assert.ok(
-    specificity(pinnedSelector) > specificity(".agent-bubbles:not(:hover):not(:focus-within) .bubble-body"),
-    "钉住规则的特异性必须压过收起态（否则一失焦就缩回）",
+    specificity(pinnedSelector) > specificity(".agent-bubble .bubble-body"),
+    "钉住必须压过单条收起态（否则一失焦就缩回）",
   );
 });
 
@@ -437,15 +457,17 @@ test("D4-8：.agent-bubble:focus-visible 有焦点环（只用令牌，不许颜
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(block), false, "焦点环不许写 hex 颜色");
 });
 
-test("D4-9：触屏（hover: none）默认展开正文与按钮（没有 hover 可用）", () => {
+test("D4-9（0.5.0-X6 重写切割）：触屏（hover: none）默认展开正文与按钮（没有 hover 可用）", () => {
   const at = SECTION_CODE.indexOf("@media (hover: none)");
   assert.ok(at >= 0, "气泡段里必须有 @media (hover: none)");
-  const rest = SECTION_CODE.slice(at);
-  const open = rest.indexOf("{");
-  const close = rest.indexOf("\n}", open);
-  const body = rest.slice(open + 1, close > open ? close : open + 400);
+  // X6：媒体块里多了 `.agent-bubble { padding: 6px 8px; }` 这条嵌套规则，
+  // 原来「找第一个 \n} 」的切法会在内层规则处提前截断 —— 改成按大括号配平。
+  const open = SECTION_CODE.indexOf("{", at);
+  const close = matchingBrace(SECTION_CODE, open);
+  const body = SECTION_CODE.slice(open + 1, close > open ? close : open + 400);
   assert.match(body, /\.bubble-body\s*\{\s*display:\s*block/, "触屏默认展开正文");
   assert.match(body, /\.bubble-actions\s*\{\s*display:\s*flex/, "触屏默认显示按钮");
+  assert.match(body, /\.agent-bubble\s*\{\s*padding:\s*6px 8px/, "触屏不许停在收起态的 3px 内边距");
 });
 
 test("D4-10：键盘相关的两条规则都在气泡段里（不是散落在别处）", () => {
